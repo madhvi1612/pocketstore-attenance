@@ -1,0 +1,10 @@
+flask               #receive requests from Python scripts, web applications, or mobile apps and return employee attendance data.
+flask-cors          #enables Cross-Origin Resource Sharing (CORS), allowing your Flask backend to be accessed by frontend applications (like your React/Vue app) running on different domains.
+pymongo             #interacts with MongoDB databases, enabling you to read, write, and update attendance data.
+fpdf2               #generates PDF files, allowing you to export attendance reports or payslips.
+insightface         #AI facial recognition library used to detect faces and generate embeddings (numerical representations of faces) for matching.
+onnxruntime         #runs the machine learning models (face detection and embedding) efficiently on your computer.
+opencv-python       #processes images, such as resizing, cropping, or converting them, which is essential for the face recognition system.
+numpy               #provides support for large, multi-dimensional arrays and matrices, along with a large collection of high-level mathematical functions to operate on these arrays.
+requests            #allows you to send HTTP requests (GET, POST, etc.) to other web servers, which is used for fetching data from or sending data to other APIs.
+psycopg2-binary     #PostgreSQL database adapter for Python

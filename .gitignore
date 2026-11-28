@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.Python
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Databases and data exports
+*.db
+*.sqlite
+*.sqlite3
+*.csv
+data/
+
+# Generated attendance and reports
+attendance/
+auto_reports/
+
+# Logs
+*.log
+logs/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Test and coverage output
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Local integration configuration
+pocketstore_emp_map*.json
+!pocketstore_emp_map.example.json
