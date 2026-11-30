@@ -52,9 +52,9 @@ bp = Blueprint('api', __name__)      #creates a Flask Blueprint named api that a
 
 mobile_dir = STATIC_DIR              #This stores the path to the static files.
 
-# Auto-migration: ensure registered_faces data from SQLite is present in PostgreSQL
+# Auto-migration: ensure registered_faces data from SQLite is present in MariaDB
 def ensure_mongo_migration():
-    from core.postgres_db import is_pg_ready
+    from core.mariadb_db import is_mariadb_ready as is_pg_ready
     if not is_pg_ready():
         return
     try:
@@ -178,7 +178,7 @@ def get_next_group_ecn(group_name):
         return ""
 
 def sync_existing_group_sequences():
-    from core.postgres_db import is_pg_ready
+    from core.mariadb_db import is_mariadb_ready as is_pg_ready
     if not is_pg_ready():
         return
     try:

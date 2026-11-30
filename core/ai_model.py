@@ -36,7 +36,7 @@ state = {
     "last_punch_timestamps": {}
 }
 
-from core.postgres_db import get_connection, release_connection
+from core.mariadb_db import get_connection, release_connection
 from core.database import registered_faces_col
 
 #it job is to load registered face embeddings from PostgreSQL into memory.

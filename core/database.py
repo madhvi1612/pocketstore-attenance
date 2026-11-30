@@ -1,11 +1,20 @@
 """
 Database connection layer.
-Fully backed by PostgreSQL for high reliability, zero data corruption,
+Fully backed by MariaDB for high reliability, zero data corruption,
 and ACID compliance across all backend routes and services.
 """
 import os
-from core.postgres_db import (
+from core.mariadb_db import (
+    init_mariadb_pool,
     init_pg_pool,
+    is_mariadb_ready,
+    is_pg_ready,
+    MariaDBAttendanceCollection,
+    MariaDBGroupsCollection,
+    MariaDBEmployeesCollection,
+    MariaDBUsersCollection,
+    MariaDBRecipientsCollection,
+    MariaDBHolidaysCollection,
     PGAttendanceCollection,
     PGGroupsCollection,
     PGEmployeesCollection,
@@ -17,19 +26,19 @@ from core.postgres_db import (
 # Threshold for face recognition match score
 RECOGNITION_THRESHOLD = 0.60
 
-# Initialize PostgreSQL Connection Pool
-init_pg_pool()
+# Initialize MariaDB Connection
+init_mariadb_pool()
 
-attendance_col = PGAttendanceCollection()
-groups_col = PGGroupsCollection()
-registered_faces_col = PGEmployeesCollection()
+attendance_col = MariaDBAttendanceCollection()
+groups_col = MariaDBGroupsCollection()
+registered_faces_col = MariaDBEmployeesCollection()
 employees_col = registered_faces_col
-users_col = PGUsersCollection()
-recipients_col = PGRecipientsCollection()
-holidays_col = PGHolidaysCollection()
+users_col = MariaDBUsersCollection()
+recipients_col = MariaDBRecipientsCollection()
+holidays_col = MariaDBHolidaysCollection()
 
-class PGDatabaseWrapper:
-    """PostgreSQL Database Wrapper supporting dict-style collection access."""
+class MariaDBWrapper:
+    """MariaDB Database Wrapper supporting dict-style collection access."""
     def __init__(self):
         self._collections = {
             "Attendance": attendance_col,
@@ -44,6 +53,7 @@ class PGDatabaseWrapper:
     def __getitem__(self, name):
         return self._collections.get(name)
 
-db = PGDatabaseWrapper()
+PGDatabaseWrapper = MariaDBWrapper
+db = MariaDBWrapper()
 
-print("[OK] PostgreSQL Database Adapter Loaded Successfully.")
+print("[OK] MariaDB Database Adapter Loaded Successfully.")
