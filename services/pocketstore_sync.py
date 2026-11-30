@@ -13,26 +13,62 @@ import json
 import requests
 from datetime import datetime
 from core.config import DATA_DIR
+from dotenv import load_dotenv
+from urllib.parse import urlparse
 
-DEFAULT_API_URL = "http://10.27.5.32:3000/api/attendance"
-DEFAULT_STAFF_URL = "http://10.27.5.32:3000/api/staff"
-DEFAULT_LOGIN_URL = "http://10.27.5.32:3000/api/auth/login"
-DEFAULT_PUNCH_URL = "http://10.27.5.32:3000/api/biometrics/device/punch"
-DEFAULT_API_KEY = "d33ee16be628f489c8548803407f918734a7da448436bdb7124bb47a0517e26e"
-DEFAULT_DEVICE_ID = "DEVICE-01"
+load_dotenv()
+
+def get_pocketstore_base_url():
+    """Retrieve base PocketStore URL from .env or derive from specific endpoints."""
+    base = os.getenv("POCKETSTORE_BASE_URL", "").strip().rstrip("/")
+    if base:
+        return base
+    for env_k in ["POCKETSTORE_PUNCH_URL", "POCKETSTORE_STAFF_URL", "POCKETSTORE_LOGIN_URL", "POCKETSTORE_API_URL"]:
+        val = os.getenv(env_k, "").strip()
+        if val and "://" in val:
+            p = urlparse(val)
+            return f"{p.scheme}://{p.netloc}"
+    return "http://localhost:3000"
+
+def get_pocketstore_api_key():
+    """Retrieve PocketStore API key from environment."""
+    return os.getenv("POCKETSTORE_API_KEY", "").strip()
+
+def get_pocketstore_device_id():
+    """Retrieve default PocketStore device ID from environment."""
+    return os.getenv("POCKETSTORE_DEVICE_ID", "DEVICE-01").strip()
 
 def get_pocketstore_login_url():
-    """Retrieve PocketStore login API URL."""
-    return os.getenv("POCKETSTORE_LOGIN_URL", DEFAULT_LOGIN_URL).strip()
+    """Retrieve PocketStore login API URL from environment or base URL."""
+    url = os.getenv("POCKETSTORE_LOGIN_URL", "").strip()
+    return url if url else f"{get_pocketstore_base_url()}/api/auth/login"
 
 def get_pocketstore_punch_url():
-    """Retrieve PocketStore biometrics device punch URL."""
-    return os.getenv("POCKETSTORE_PUNCH_URL", DEFAULT_PUNCH_URL).strip()
+    """Retrieve PocketStore biometrics device punch URL from environment or base URL."""
+    url = os.getenv("POCKETSTORE_PUNCH_URL", "").strip()
+    return url if url else f"{get_pocketstore_base_url()}/api/biometrics/device/punch"
+
+def get_pocketstore_staff_url():
+    """Retrieve PocketStore staff URL from environment or base URL."""
+    url = os.getenv("POCKETSTORE_STAFF_URL", "").strip()
+    return url if url else f"{get_pocketstore_base_url()}/api/staff"
+
+def get_pocketstore_attendance_url():
+    """Retrieve PocketStore attendance API URL from environment or base URL."""
+    url = os.getenv("POCKETSTORE_API_URL", "").strip()
+    return url if url else f"{get_pocketstore_base_url()}/api/attendance"
+
+# Dynamic fallback aliases
+DEFAULT_API_URL = get_pocketstore_attendance_url()
+DEFAULT_STAFF_URL = get_pocketstore_staff_url()
+DEFAULT_LOGIN_URL = get_pocketstore_login_url()
+DEFAULT_PUNCH_URL = get_pocketstore_punch_url()
+DEFAULT_API_KEY = get_pocketstore_api_key()
+DEFAULT_DEVICE_ID = get_pocketstore_device_id()
 
 def pocketstore_admin_login(email, password, role="admin"):
     """
-    Authenticate user with PocketStore login API:
-    POST http://10.27.5.32:3000/api/auth/login
+    Authenticate user with PocketStore login API.
     Data: {"email": "...", "password": "..."}
     Note: Do not send 'role' in payload.
     """
@@ -51,12 +87,14 @@ def pocketstore_admin_login(email, password, role="admin"):
 
     try:
         print(f"[{datetime.now()}] [PocketStore] Authenticating user ({clean_email}) with {login_url}")
+        api_key = get_pocketstore_api_key()
         resp = requests.post(
             login_url,
             json=payload,
             headers={
                 "Content-Type": "application/json",
-                "X-API-KEY": DEFAULT_API_KEY
+                "X-API-KEY": api_key,
+                "X-API-Key": api_key
             },
             timeout=10
         )
@@ -182,10 +220,10 @@ def pocketstore_admin_login(email, password, role="admin"):
 
 def get_pocketstore_config():
     """Retrieve PocketStore configuration from environment variables."""
-    api_url = os.getenv("POCKETSTORE_API_URL", DEFAULT_API_URL).strip()
-    staff_url = os.getenv("POCKETSTORE_STAFF_URL", DEFAULT_STAFF_URL).strip()
-    api_key = os.getenv("POCKETSTORE_API_KEY", DEFAULT_API_KEY).strip()
-    device_id = os.getenv("POCKETSTORE_DEVICE_ID", DEFAULT_DEVICE_ID).strip()
+    api_url = get_pocketstore_attendance_url()
+    staff_url = get_pocketstore_staff_url()
+    api_key = get_pocketstore_api_key()
+    device_id = get_pocketstore_device_id()
     return api_url, staff_url, api_key, device_id
 
 def fetch_pocketstore_staff(device_id=None, branch=None):
@@ -195,7 +233,7 @@ def fetch_pocketstore_staff(device_id=None, branch=None):
     Header: X-API-KEY: <key>
     """
     api_url, staff_url, api_key, default_device = get_pocketstore_config()
-    target_url = staff_url if staff_url else "http://10.27.5.32:3000/api/staff"
+    target_url = staff_url
     
     params = {}
     if branch is not None and str(branch).strip():
@@ -275,7 +313,7 @@ def fetch_pocketstore_staff(device_id=None, branch=None):
         print(f"[{datetime.now()}] [PocketStore] Error fetching staff: {err_str}")
         return {
             "success": False,
-            "message": f"Cannot connect to PocketStore server (10.27.5.32:3000): {err_str}",
+            "message": f"Cannot connect to PocketStore server ({target_url}): {err_str}",
             "staff": []
         }
 
@@ -298,7 +336,7 @@ def resolve_emp_id(name):
     """
     Resolves the PocketStore emp_id for a given employee name:
     1. Checks local SQLite database (registered_faces).
-    2. Checks PocketStore get_staff.php API directly.
+    2. Checks PocketStore staff API directly.
     """
     info = resolve_emp_info(name)
     return info.get("emp_id") if info else None
@@ -310,7 +348,7 @@ def get_cached_pocketstore_staff(device_id=None, force=False):
     import time
     global _STAFF_CACHE
     now = time.time()
-    dev = (device_id or DEFAULT_DEVICE_ID).strip()
+    dev = (device_id or get_pocketstore_device_id()).strip()
     if not force and _STAFF_CACHE["staff"] and _STAFF_CACHE["device_id"] == dev and (now - _STAFF_CACHE["timestamp"]) < 180:
         return _STAFF_CACHE["staff"], _STAFF_CACHE.get("branch", "")
     
@@ -329,7 +367,7 @@ def resolve_emp_info(name, device_id=None):
     """
     Resolves employee info (emp_id, device_id, branch) using:
     1. Local SQLite registered_faces
-    2. PocketStore get_staff.php API directly (http://10.128.127.106/pocketstore-new/api/get_staff.php)
+    2. PocketStore staff API directly.
     Does NOT use PostgreSQL.
     """
     if not name:

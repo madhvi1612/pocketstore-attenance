@@ -2880,7 +2880,7 @@ def reactivate_employee():
         return jsonify({"success": False, "message": str(e)})
 
 #Log in
-# Authenticate admin/manager using PocketStore login API (POST http://10.27.5.32:3000/api/auth/login)
+# Authenticate admin/manager using PocketStore login API
 @bp.route('/api/login', methods=['POST'])
 def api_login():
     data = request.json or {}
