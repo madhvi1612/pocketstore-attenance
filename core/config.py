@@ -6,6 +6,10 @@ import os
 import sys         #Provides access to system-specific parameters and functions.
 from dotenv import load_dotenv  #Loads variables from a .env file.
 
+# Cap native BLAS/OpenMP/ONNX thread pools before numeric or AI libraries load
+for _env_key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS", "NO_ALBUMENTATIONS_UPDATE"):
+    os.environ.setdefault(_env_key, "1")
+
 load_dotenv()   #load_dotenv() loads environment variables from a .env file, if one is found.
 
 

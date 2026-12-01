@@ -39,7 +39,7 @@ def parse_expected_hours(expected_val):
 
 
 #intended to calculate an employee's work duration and attendance status.
-def calculate_work_duration(history, record=None, date_str=None, return_parsed_times=False, group_rules=None):
+def calculate_work_duration(history, record=None, date_str=None, return_parsed_times=False, group_rules=None, is_holiday=None):
     if group_rules is None:
         if record and isinstance(record, dict) and "group_rules" in record:
             group_rules = record["group_rules"]
@@ -133,7 +133,8 @@ def calculate_work_duration(history, record=None, date_str=None, return_parsed_t
 
     
     # 5. Status Determination
-    is_holiday = holidays_col.find_one({"date": date_str}) if holidays_col is not None else None
+    if is_holiday is None:
+        is_holiday = bool(holidays_col.find_one({"date": date_str})) if holidays_col is not None else False
     if is_holiday: return total_sec, "Holiday", "", 0, 0
 
     in_t = to_sec(record.get('IN'))
@@ -242,7 +243,7 @@ def calculate_work_duration(history, record=None, date_str=None, return_parsed_t
     
     return max(0, total_sec), status, ", ".join(miss), shift_total_sec, time_short_sec
 
-def get_enhanced_record(name, date_str, record, group_rules=None):
+def get_enhanced_record(name, date_str, record, group_rules=None, is_holiday=None):
     """Calculate live stats and apply defaults for a specific employee record on a given date."""
     rec = {**record}
     if group_rules is None:
@@ -261,7 +262,7 @@ def get_enhanced_record(name, date_str, record, group_rules=None):
     pass
     
     # Calculate live duration and status and get actual reconstructed scan times
-    w, s, m, parsed_times, shift_total_sec, time_short_sec = calculate_work_duration(history, rec, date_str, return_parsed_times=True, group_rules=group_rules)
+    w, s, m, parsed_times, shift_total_sec, time_short_sec = calculate_work_duration(history, rec, date_str, return_parsed_times=True, group_rules=group_rules, is_holiday=is_holiday)
     t_str = format_sec(w)
     
     rec.update({

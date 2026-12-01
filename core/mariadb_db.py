@@ -1,5 +1,6 @@
 import os
 import json
+import queue
 import pymysql
 from pymysql.cursors import DictCursor
 from dotenv import load_dotenv
@@ -12,10 +13,25 @@ DB_PORT = int(os.getenv("MARIADB_PORT", os.getenv("DB_PORT", 3306)))
 DB_USER = os.getenv("MARIADB_USER", os.getenv("DB_USER", "root"))
 DB_PASSWORD = os.getenv("MARIADB_PASSWORD", os.getenv("DB_PASSWORD", "root"))
 DB_DATABASE = os.getenv("MARIADB_DATABASE", os.getenv("DB_NAME", "smart_attendance"))
+DB_POOL_SIZE = max(1, int(os.getenv("MARIADB_POOL_SIZE", 5)))
 
 _mariadb_connected = False
 _last_attempt = 0
 _attempt_failed = False
+_conn_pool = queue.LifoQueue(maxsize=DB_POOL_SIZE)
+
+def _new_raw_connection():
+    return pymysql.connect(
+        host=DB_HOST,
+        port=DB_PORT,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        database=DB_DATABASE,
+        charset='utf8mb4',
+        cursorclass=DictCursor,
+        connect_timeout=3,
+        autocommit=True
+    )
 
 def init_mariadb_pool():
     global _mariadb_connected, _last_attempt, _attempt_failed
@@ -24,25 +40,21 @@ def init_mariadb_pool():
     if _attempt_failed and (now - _last_attempt) < 60:
         return None
     _last_attempt = now
+    conn = None
     try:
-        conn = pymysql.connect(
-            host=DB_HOST,
-            port=DB_PORT,
-            user=DB_USER,
-            password=DB_PASSWORD,
-            database=DB_DATABASE,
-            charset='utf8mb4',
-            cursorclass=DictCursor,
-            connect_timeout=3,
-            autocommit=True
-        )
+        conn = _new_raw_connection()
         _mariadb_connected = True
         _attempt_failed = False
-        print(f"[OK] MariaDB Connection Initialized ({DB_USER}@{DB_HOST}:{DB_PORT}/{DB_DATABASE}).")
+        print(f"[OK] MariaDB Connection Pool Initialized ({DB_USER}@{DB_HOST}:{DB_PORT}/{DB_DATABASE}, max={DB_POOL_SIZE}).")
         create_tables_if_not_exist(conn)
-        conn.close()
+        release_connection(conn)
         return True
     except Exception as e:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
         _attempt_failed = True
         _mariadb_connected = False
         print(f"[INFO] MariaDB Offline (using local SQLite fallback): {e}")
@@ -58,29 +70,44 @@ def is_mariadb_ready():
 is_pg_ready = is_mariadb_ready
 
 def get_connection(safe=False):
+    # Try reusing an idle pooled connection first
+    while True:
+        try:
+            conn = _conn_pool.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            conn.ping(reconnect=True)
+            return conn
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     try:
-        conn = pymysql.connect(
-            host=DB_HOST,
-            port=DB_PORT,
-            user=DB_USER,
-            password=DB_PASSWORD,
-            database=DB_DATABASE,
-            charset='utf8mb4',
-            cursorclass=DictCursor,
-            connect_timeout=3,
-            autocommit=True
-        )
-        return conn
+        return _new_raw_connection()
     except Exception as e:
         if safe:
             return None
         raise ConnectionError(f"MariaDB connection error: {e}")
 
 def release_connection(conn):
-    if conn:
+    if not conn:
+        return
+    try:
+        if not conn.open:
+            return
+        _conn_pool.put_nowait(conn)
+    except queue.Full:
         try:
             conn.close()
-        except:
+        except Exception:
+            pass
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
             pass
 
 def create_tables_if_not_exist(conn=None):

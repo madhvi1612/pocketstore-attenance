@@ -12,12 +12,18 @@
 # Employee groups and shift rules
 # Holidays and email recipients
 
+import os        #creates directories, reads environment variables, builds paths, and removes files.
+
+# Cap native BLAS/OpenMP/ONNX thread pools before cv2/numpy/ai_model import
+for _env_key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS", "NO_ALBUMENTATIONS_UPDATE"):
+    os.environ.setdefault(_env_key, "1")
+
 import secrets  # used to generate secure, random API keys
+from concurrent.futures import ThreadPoolExecutor
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.exceptions import HTTPException
 from core.database import db  # imports your MongoDB database connection
 
-import os        #creates directories, reads environment variables, builds paths, and removes files.
 import cv2       #processes captured face images
 import time      #provides timestamps and is used for duplicate-scan prevention
 import base64    #decodes images sent by the browser
@@ -51,6 +57,20 @@ from services.pocketstore_sync import sync_punch_event
 bp = Blueprint('api', __name__)      #creates a Flask Blueprint named api that allows you to organize routes separately from your main Flask application.
 
 mobile_dir = STATIC_DIR              #This stores the path to the static files.
+
+# Bounded background worker pool to prevent unbounded OS thread creation under CloudLinux NPROC limits
+_bg_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vibeid-bg")
+_report_lock = threading.Lock()
+_recalc_lock = threading.Lock()
+
+def _run_daily_report_once():
+    """Run daily report check without overlapping concurrent executions."""
+    if not _report_lock.acquire(blocking=False):
+        return
+    try:
+        check_and_send_daily_report()
+    finally:
+        _report_lock.release()
 
 # Auto-migration: ensure registered_faces data from SQLite is present in MariaDB
 def ensure_mongo_migration():
@@ -123,19 +143,27 @@ def sequence_group_members(group_name, start_ecn_str):
             for idx, doc in enumerate(docs):
                 cur_num = start_num + idx
                 cur_ecn = format_ecn(prefix, cur_num, digits_len)
-                registered_faces_col.update_one({"_id": doc["_id"]}, {"$set": {"ecn_code": cur_ecn}})
+                if doc.get("ecn_code") != cur_ecn:
+                    registered_faces_col.update_one({"_id": doc["_id"]}, {"$set": {"ecn_code": cur_ecn}})
         # Also sync to SQLite if file exists
         if os.path.exists(DB_PATH):
+            conn = None
             try:
-                conn = sqlite3.connect(DB_PATH)
-                rows = conn.execute("SELECT id FROM registered_faces WHERE group_name = ? ORDER BY id ASC", (group_name,)).fetchall()
-                for idx, (emp_id,) in enumerate(rows):
+                conn = sqlite3.connect(DB_PATH, timeout=10)
+                rows = conn.execute("SELECT id, ecn_code FROM registered_faces WHERE group_name = ? ORDER BY id ASC", (group_name,)).fetchall()
+                changed = False
+                for idx, (emp_id, existing_ecn) in enumerate(rows):
                     cur_num = start_num + idx
                     cur_ecn = format_ecn(prefix, cur_num, digits_len)
-                    conn.execute("UPDATE registered_faces SET ecn_code = ? WHERE id = ?", (cur_ecn, emp_id))
-                conn.commit()
-                conn.close()
+                    if existing_ecn != cur_ecn:
+                        conn.execute("UPDATE registered_faces SET ecn_code = ? WHERE id = ?", (cur_ecn, emp_id))
+                        changed = True
+                if changed:
+                    conn.commit()
             except: pass
+            finally:
+                if conn:
+                    conn.close()
     except Exception as e:
         print(f"sequence_group_members error for {group_name}:", e)
 
@@ -1209,7 +1237,10 @@ def get_reports():
         attendance_col.update_one({"date": date_q}, {"$set": {"attendance": att}})
     #Prepare the date and the output dictionary
     today_str = datetime.now().strftime('%Y-%m-%d')
+    is_holiday_date = bool(holidays_col.find_one({"date": date_q})) if holidays_col is not None else False
+    is_sunday_date = datetime.strptime(date_q, '%Y-%m-%d').weekday() == 6
     records = {}
+    pending_att_updates = {}
 
     #it retrieves the registration date and assigned group.
     for name in names:
@@ -1267,7 +1298,7 @@ def get_reports():
 
         #Check whether the employee has an attendance record
         if name in att:
-            records[name] = get_enhanced_record(name, date_q, att[name], group_rules=group_rules)
+            records[name] = get_enhanced_record(name, date_q, att[name], group_rules=group_rules, is_holiday=is_holiday_date)
             
             # If the employee is inactive on this date, always override to Disabled
             if not is_active and leave_date and date_q >= leave_date:
@@ -1280,7 +1311,7 @@ def get_reports():
                 records[name]['total_work_live'] = '00:00:00'
                 records[name]['time_short'] = ''
                 
-            #  Check whether the attendance record needs to be synchronized with MongoDB
+            #  Check whether the attendance record needs to be synchronized with DB
             needs_sync = (
                 records[name]['total_work'] != att[name].get('total_work') or
                 records[name]['status_type'] != att[name].get('status_type') or
@@ -1289,27 +1320,23 @@ def get_reports():
                 'time_short' not in att[name] or
                 'total_work_live' not in att[name]
             )
-            # Update the existing attendance record in MongoDB
             if needs_sync:
-                attendance_col.update_one({"date": date_q}, {"$set": {f"attendance.{name}": records[name]}})
+                pending_att_updates[f"attendance.{name}"] = records[name]
         else: 
-            # Determine status if Sunday or Holiday
-            dt = datetime.strptime(date_q, '%Y-%m-%d')
-            is_sunday = dt.weekday() == 6
-            is_holiday = holidays_col.find_one({"date": date_q}) if holidays_col is not None else None
-            
-            if is_holiday: status = "Holiday"
-            elif is_sunday: status = "Sunday"
+            if is_holiday_date: status = "Holiday"
+            elif is_sunday_date: status = "Sunday"
             else: status = "Absent"
 
-            #creats missing attendence records
+            #creates missing attendance records
             records[name] = {
                 "name": name, "status_type": status, "history": [],
                 "shift_in": group_rules.get("shift_in", "09:00") if group_rules else "09:00",
                 "group_rules": group_rules
             }
-            # Automatically add the record to MongoDB so it's physically present
-            attendance_col.update_one({"date": date_q}, {"$set": {f"attendance.{name}": records[name]}}, upsert=True)
+            pending_att_updates[f"attendance.{name}"] = records[name]
+
+    if pending_att_updates:
+        attendance_col.update_one({"date": date_q}, {"$set": pending_att_updates}, upsert=True)
     
     #handles cleanup of old or invalid attendance entries.
     if needs_db_cleanup:
@@ -1382,8 +1409,9 @@ def get_employee_history():
     all_dates = [(start_dt + timedelta(days=i)).strftime('%Y-%m-%d') for i in range(delta.days + 1)]
     all_dates.sort(reverse=True)
     
-    # Fetch existing docs once from mongoDB
+    # Fetch existing docs & holidays once from DB
     existing_docs = {d['date']: d for d in attendance_col.find({"date": {"$gte": start_date, "$lte": end_date}})}
+    holidays_set = {h['date'] for h in holidays_col.find({"date": {"$gte": start_date, "$lte": end_date}})} if holidays_col is not None else set()
 
     #Get today's date and the employee's group rules
     today_str = datetime.now().strftime('%Y-%m-%d')
@@ -1429,15 +1457,15 @@ def get_employee_history():
             })
             continue  #prevents the normal attendance calculation from running for that date.
 
+        is_holiday = date_str in holidays_set
         #If attendance exists, enhance the record
         if att_data:
-            enhanced = get_enhanced_record(name, date_str, att_data, group_rules=date_rules)
+            enhanced = get_enhanced_record(name, date_str, att_data, group_rules=date_rules, is_holiday=is_holiday)
 
         #If attendance does not exist, determine the status
         else:
             dt = datetime.strptime(date_str, '%Y-%m-%d')
             is_sunday = dt.weekday() == 6
-            is_holiday = holidays_col.find_one({"date": date_str}) if holidays_col is not None else None
             
             if is_holiday: status = "Holiday"
             elif is_sunday: status = "Sunday"
@@ -1586,7 +1614,8 @@ def process():
                 "voice": True
             })
         
-        # Check whether registered faces exist
+        # Check whether registered faces exist (ensure lazy load under WSGI)
+        ai.ensure_brain_loaded()
         if ai.state["known_embeddings"] is None or len(ai.state["known_embeddings"]) == 0:
             return jsonify({"success": False, "message": "No Registered Faces Found"})
 
@@ -1680,8 +1709,8 @@ def process():
             raw_base64 = data['image'].split(',')[1] if 'image' in data and ',' in data['image'] else None
             filename = f"{t_str.replace(':','-')}_{match}_{mode}.jpg"
             
-            # Synchronize attendance directly with PocketStore API (manage_attendance.php)
-            threading.Thread(target=sync_punch_event, args=(match, mode, t_str, today), daemon=True).start()
+            # Synchronize attendance directly with PocketStore API (bounded worker pool)
+            _bg_executor.submit(sync_punch_event, match, mode, t_str, today)
             
             # Save proof photo
             try:
@@ -1694,9 +1723,9 @@ def process():
                 with open(LOG_FILE, 'a') as f: f.write(f"{today},{t_str},{match},{mode}\n")
             except: pass
             
-            # Send the daily report only for checkout
+            # Send the daily report only for checkout (deduplicated & bounded)
             if mode == 'OUT':
-                threading.Thread(target=check_and_send_daily_report, daemon=True).start()
+                _bg_executor.submit(_run_daily_report_once)
             
             # Generate the voice-alert message
             if mode == 'IN':
@@ -1865,7 +1894,7 @@ def update_attendance():
         enhanced['source'] = 'Frontend Edit'   #Mark the record as a frontend edit
         attendance_col.update_one({"date": date_query}, {"$set": {f"attendance.{name}": enhanced}})   #Save the updated attendance record
 
-    threading.Thread(target=check_and_send_daily_report, daemon=True).start()   #Run background tasks 
+    _bg_executor.submit(_run_daily_report_once)   #Run background tasks 
     return jsonify({"success": True, "message": "Updated Successfully"})   #Return success response
 
 #alculates an employee's attendance statistics for a selected month or date range.
@@ -1926,6 +1955,7 @@ def get_employee_stats():
         query["date"] = {"$regex": f"^{datetime.now().strftime('%Y-%m')}"}
     
     cursor = list(attendance_col.find(query))  #Fetch the attendance documents
+    holidays_set = {h['date'] for h in holidays_col.find()} if holidays_col is not None else set()
     today_str = datetime.now().strftime('%Y-%m-%d')
     live_group_rules = resolve_group_rules(emp_group)
     
@@ -1965,7 +1995,7 @@ def get_employee_stats():
         #Identify Sundays and holidays
         dt = datetime.strptime(doc_date, '%Y-%m-%d')
         is_sunday = dt.weekday() == 6
-        is_holiday = holidays_col.find_one({"date": doc_date}) if holidays_col is not None else None
+        is_holiday = doc_date in holidays_set
 
         #Select the attendance rules for each date
         date_rules = None
@@ -1984,7 +2014,7 @@ def get_employee_stats():
 
             #Recalculate attendance and count present days
         if att_data:
-            enhanced = get_enhanced_record(name, doc_date, att_data, group_rules=date_rules)
+            enhanced = get_enhanced_record(name, doc_date, att_data, group_rules=date_rules, is_holiday=is_holiday)
             status = enhanced.get("status_type", "Absent")
             if status not in ["Absent", "Sunday", "Holiday", "Not Registered", "-"]:
                 present_dates.add(doc_date)
@@ -2014,7 +2044,7 @@ def get_employee_stats():
         if d_str not in present_dates:
             dt = datetime.strptime(d_str, '%Y-%m-%d')
             is_sunday = dt.weekday() == 6
-            is_holiday = holidays_col.find_one({"date": d_str}) if holidays_col is not None else None
+            is_holiday = d_str in holidays_set
             if not is_sunday and not is_holiday:  
                 absent_dates.append(d_str)    #Identify absent days by checking if the date is not in present_dates and is not a Sunday or holiday
     
@@ -2704,8 +2734,9 @@ def _run_recalculate_all():
             all_groups["Default"] = DEFAULT_GROUP_RULES.copy()
         today_str = datetime.now().strftime('%Y-%m-%d')
 
-        # Retrieve all attendance documents
+        # Retrieve all attendance documents and holidays once
         all_docs = list(attendance_col.find({}, {"_id": 1, "date": 1, "attendance": 1}))
+        holidays_set = {h['date'] for h in holidays_col.find()} if holidays_col is not None else set()
         _recalc_status["dates"] = len(all_docs)
 
         #Define statuses that should not be recalculated
@@ -2759,7 +2790,7 @@ def _run_recalculate_all():
 
                         #Recalculate the employee's attendance
                 try:
-                    enhanced = get_enhanced_record(name, date_str, record, group_rules=group_rules)
+                    enhanced = get_enhanced_record(name, date_str, record, group_rules=group_rules, is_holiday=(date_str in holidays_set))
                     _recalc_status["records"] += 1
 
                     # Detect any change worth writing back
@@ -2798,9 +2829,11 @@ def _run_recalculate_all():
 @bp.route('/api/recalculate_all', methods=['POST'])
 def recalculate_all():
     global _recalc_status
-    if _recalc_status["running"]:
-        return jsonify({"success": False, "message": "Recalculation already in progress"})
-    threading.Thread(target=_run_recalculate_all, daemon=True).start()
+    with _recalc_lock:
+        if _recalc_status["running"]:
+            return jsonify({"success": False, "message": "Recalculation already in progress"})
+        _recalc_status["running"] = True
+        threading.Thread(target=_run_recalculate_all, daemon=True, name="vibeid-recalc").start()
     return jsonify({"success": True, "message": "Recalculation started in background"})
 
 #Get the status of the recalculation
@@ -2983,33 +3016,39 @@ def api_send_report_email():
     # Get sender credentials from environment variables
     sender, pw = os.getenv("MAIL_USERNAME"), os.getenv("MAIL_PASSWORD")
     success_count = 0
-    
-    #Send the email to each recipient
-    for r in recipients:
-        try:
-            msg = MIMEMultipart()
-            msg['From'] = f"VibeID Reports <{sender}>"
-            msg['To'] = r
-            msg['Subject'] = f"Manual Attendance Report - {datetime.now().strftime('%Y-%m-%d')}"
-            msg.attach(MIMEText("Please find the requested attendance report attached.", 'plain'))
-            
-            with open(temp_path, 'rb') as f:   #read the file in binary mode
-                part = MIMEBase('application', 'pdf')
-                part.set_payload(f.read())
-                encoders.encode_base64(part)
-                part.add_header('Content-Disposition', f'attachment; filename="{file.filename}"')
-                msg.attach(part)
-            
-            with smtplib.SMTP(os.getenv("MAIL_SERVER"), int(os.getenv("MAIL_PORT"))) as s:    # SMTP server
-                s.starttls()    #start TLS
-                s.login(sender, pw)    #login
-                s.sendmail(sender, r, msg.as_string())    #send email
-                success_count += 1
-        except Exception as e:
-            print(f"Error sending email to {r}: {e}")
-            
+
+    with open(temp_path, 'rb') as f:
+        pdf_bytes = f.read()
+
+    #Send the email to each recipient using a single SMTP session with timeout
+    try:
+        with smtplib.SMTP(os.getenv("MAIL_SERVER"), int(os.getenv("MAIL_PORT")), timeout=15) as s:
+            s.starttls()
+            s.login(sender, pw)
+            for r in recipients:
+                try:
+                    msg = MIMEMultipart()
+                    msg['From'] = f"VibeID Reports <{sender}>"
+                    msg['To'] = r
+                    msg['Subject'] = f"Manual Attendance Report - {datetime.now().strftime('%Y-%m-%d')}"
+                    msg.attach(MIMEText("Please find the requested attendance report attached.", 'plain'))
+
+                    part = MIMEBase('application', 'pdf')
+                    part.set_payload(pdf_bytes)
+                    encoders.encode_base64(part)
+                    part.add_header('Content-Disposition', f'attachment; filename="{file.filename}"')
+                    msg.attach(part)
+
+                    s.sendmail(sender, r, msg.as_string())
+                    success_count += 1
+                except Exception as e:
+                    print(f"Error sending email to {r}: {e}")
+    except Exception as e:
+        print(f"SMTP connection error: {e}")
+
     # Remove the temporary file
-    os.remove(temp_path)
+    if os.path.exists(temp_path):
+        os.remove(temp_path)
     
     # Check if the email was sent successfully
     if success_count > 0:
@@ -3151,9 +3190,9 @@ def get_range_reports():             #get employee attendance report for a selec
             if not date_rules:
                 date_rules = group_rules
 
-            #Calculate attendance when a record exist
+            #Calculate attendance when a record exists
             if att_data:
-                enhanced = get_enhanced_record(clean_n, date_str, att_data, group_rules=date_rules)
+                enhanced = get_enhanced_record(clean_n, date_str, att_data, group_rules=date_rules, is_holiday=bool(holidays.get(date_str)))
                 status = enhanced.get("status_type", "Absent")
                 in_time = enhanced.get("IN", "-")
                 out_time = enhanced.get("OUT", "-")

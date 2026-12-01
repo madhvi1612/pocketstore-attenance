@@ -10,7 +10,7 @@ from email.mime.base import MIMEBase
 from email import encoders
 from fpdf import FPDF
 from core.config import BASE_DIR, DB_PATH, AUTO_REPORT_DIR, DATA_DIR
-from core.database import attendance_col, recipients_col, registered_faces_col
+from core.database import attendance_col, recipients_col, registered_faces_col, holidays_col
 from core.time_utils import calculate_work_duration, format_sec
 
 def _get_employees_meta():
@@ -27,13 +27,16 @@ def _get_employees_meta():
         except Exception:
             pass
     if os.path.exists(DB_PATH):
+        conn = None
         try:
-            conn = sqlite3.connect(DB_PATH)
+            conn = sqlite3.connect(DB_PATH, timeout=10)
             emps = {r[0].strip(): (r[1], r[2] if len(r)>2 else 1, r[3] if len(r)>3 else None) for r in conn.execute("SELECT name, registration_date, is_active, leave_date FROM registered_faces")}
-            conn.close()
             return emps
         except Exception:
             pass
+        finally:
+            if conn:
+                conn.close()
     return {}
 
 
@@ -209,6 +212,7 @@ def send_daily_report_email(date_str, pdf_path):
             names = list(employees.keys())
             day_data = attendance_col.find_one({"date": date_str})
             att = day_data.get("attendance", {}) if day_data else {}
+            is_holiday = bool(holidays_col.find_one({"date": date_str})) if holidays_col is not None else False
             
             # PRE-CLEAN THE ATTENDANCE DICTIONARY FOR MATCHING
             clean_att = {k.strip(): v for k, v in att.items()}
@@ -244,7 +248,7 @@ def send_daily_report_email(date_str, pdf_path):
                 if clean_n in clean_att:
                     record = clean_att[clean_n]
                     hist = record.get('history', [])
-                    w, s, m, _st, _ts = calculate_work_duration(hist, record, date_str)
+                    w, s, m, _st, _ts = calculate_work_duration(hist, record, date_str, is_holiday=is_holiday)
                     recs[clean_n] = {**record, "total_work_live": format_sec(w), "status_type": s}
                 else: recs[clean_n] = {"status_type": "Absent"}
             pdf_path = generate_pdf_report_backend(date_str, recs)
@@ -252,28 +256,30 @@ def send_daily_report_email(date_str, pdf_path):
             print(f"Error generating PDF: {e}")
             return
 
-    #Get all email recipients from the database``
+    #Get all email recipients from the database
     recs = [r['email'] for r in recipients_col.find()]
     if not recs: return
     sender, pw = os.getenv("MAIL_USERNAME"), os.getenv("MAIL_PASSWORD")
-    
+
+    with open(pdf_path, 'rb') as f:
+        pdf_bytes = f.read()
+
     email_success = False
-    for r in recs:
-        try:
-            #set the email subject, and add the email to the recipients
-            msg = MIMEMultipart(); msg['From'] = f"VibeID <{sender}>"; msg['To'] = r; msg['Subject'] = f"Attendance Report - {date_str}" 
-            # attach the email body
-            msg.attach(MIMEText(f"Attendance summary for {date_str} attached.", 'plain'))
-            # attach the PDF report to the email
-            with open(pdf_path, 'rb') as f:
-                part = MIMEBase('application', 'pdf'); part.set_payload(f.read()); encoders.encode_base64(part)
-                part.add_header('Content-Disposition', f'attachment; filename="Attendance_{date_str}.pdf"'); msg.attach(part)
-            # send the email
-            with smtplib.SMTP(os.getenv("MAIL_SERVER"), int(os.getenv("MAIL_PORT"))) as s:
-                s.starttls(); s.login(sender, pw); s.sendmail(sender, r, msg.as_string())
-                email_success = True
-        except Exception as e:
-            print(f"Failed to send to {r}: {e}")
+    try:
+        with smtplib.SMTP(os.getenv("MAIL_SERVER"), int(os.getenv("MAIL_PORT")), timeout=15) as s:
+            s.starttls(); s.login(sender, pw)
+            for r in recs:
+                try:
+                    msg = MIMEMultipart(); msg['From'] = f"VibeID <{sender}>"; msg['To'] = r; msg['Subject'] = f"Attendance Report - {date_str}"
+                    msg.attach(MIMEText(f"Attendance summary for {date_str} attached.", 'plain'))
+                    part = MIMEBase('application', 'pdf'); part.set_payload(pdf_bytes); encoders.encode_base64(part)
+                    part.add_header('Content-Disposition', f'attachment; filename="Attendance_{date_str}.pdf"'); msg.attach(part)
+                    s.sendmail(sender, r, msg.as_string())
+                    email_success = True
+                except Exception as e:
+                    print(f"Failed to send to {r}: {e}")
+    except Exception as e:
+        print(f"SMTP connection error while sending report: {e}")
 
     if email_success:
         sent_data[date_str] = True
@@ -291,6 +297,7 @@ def _build_records_for_date(date_str):
         #fetch attendance data for the specific date from the database
         day_data = attendance_col.find_one({"date": date_str})
         att = day_data.get("attendance", {}) if day_data else {}
+        is_holiday = bool(holidays_col.find_one({"date": date_str})) if holidays_col is not None else False
         clean_att = {k.strip(): v for k, v in att.items()}
 
         #process and calculate attendance for each employee
@@ -322,7 +329,7 @@ def _build_records_for_date(date_str):
 
             if name in clean_att:
                 record = clean_att[name]
-                w, s, _, _st, _ts = calculate_work_duration(record.get('history', []), record, date_str)
+                w, s, _, _st, _ts = calculate_work_duration(record.get('history', []), record, date_str, is_holiday=is_holiday)
                 recs[name] = {**record, "total_work_live": format_sec(w), "status_type": s}
             else:
                 recs[name] = {"status_type": "Absent"}

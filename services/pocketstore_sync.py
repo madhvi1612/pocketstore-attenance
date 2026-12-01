@@ -10,6 +10,7 @@ NOTE: Old /api/attendance endpoint is NO LONGER USED.
 
 import os
 import json
+import threading
 import requests
 from datetime import datetime
 from core.config import DATA_DIR
@@ -17,6 +18,16 @@ from dotenv import load_dotenv
 from urllib.parse import urlparse
 
 load_dotenv()
+
+_http_local = threading.local()
+
+def _get_http_session():
+    """Return a thread-local requests.Session for safe HTTP connection reuse."""
+    sess = getattr(_http_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _http_local.session = sess
+    return sess
 
 def get_pocketstore_base_url():
     """Retrieve base PocketStore URL from .env or derive from specific endpoints."""
@@ -88,7 +99,7 @@ def pocketstore_admin_login(email, password, role="admin"):
     try:
         print(f"[{datetime.now()}] [PocketStore] Authenticating user ({clean_email}) with {login_url}")
         api_key = get_pocketstore_api_key()
-        resp = requests.post(
+        resp = _get_http_session().post(
             login_url,
             json=payload,
             headers={
@@ -255,7 +266,7 @@ def fetch_pocketstore_staff(device_id=None, branch=None):
 
     try:
         print(f"[{datetime.now()}] [PocketStore] Fetching staff from {target_url} with params={params}")
-        resp = requests.get(target_url, headers=headers, params=params, timeout=15)
+        resp = _get_http_session().get(target_url, headers=headers, params=params, timeout=15)
         if resp.status_code == 200:
             data = resp.json()
             raw_staff = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
@@ -487,7 +498,7 @@ def send_pocketstore_device_punch(staff_id, branch, device_id, work_date,
               f"device={device_id_str}, branch={branch_str}, staff_id={staff_id}, "
               f"date={work_date}, IN={in_time}, OUT={out_time}, "
               f"LUNCH_IN={lunch_in}, LUNCH_OUT={lunch_out}")
-        resp = requests.post(punch_url, json=payload, headers=headers, timeout=15)
+        resp = _get_http_session().post(punch_url, json=payload, headers=headers, timeout=15)
         try:
             rjson = resp.json()
         except Exception:
