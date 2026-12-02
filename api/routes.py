@@ -548,6 +548,13 @@ input { width:100%; padding:20px; border-radius:20px; border:none; background:#f
     <div id="staffCountBadge" style="font-size:11px;font-weight:700;color:#64748b;"></div>
   </div>
 </div>
+<div id="attendanceResyncPanel" style="display:none;margin:8px 0 14px;padding:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;text-align:left;">
+  <div style="font-size:13px;font-weight:800;color:#1e293b;margin-bottom:4px;">Resync old attendance</div>
+  <div style="font-size:11px;color:#64748b;margin-bottom:8px;">Choose a date to resend locally saved clock-in, clock-out, and break records.</div>
+  <input type="date" id="attendanceResyncDate" style="width:100%;margin:0 0 8px;padding:9px 10px;border:1px solid #cbd5e1;border-radius:10px;">
+  <button type="button" class="btn" id="attendanceResyncBtn" onclick="resyncAttendanceDay()" style="padding:10px;">Resync selected date</button>
+  <div id="attendanceResyncStatus" role="status" aria-live="polite" style="font-size:12px;margin-top:8px;color:#475569;"></div>
+</div>
 <input type="hidden" id="name" value="">
 <input type="hidden" id="empGroup" value="Default">
 <button class="btn" onclick="startReg()">Begin Scan</button>
@@ -685,6 +692,7 @@ function openAdmin() {
     const session = getKioskAdminSession();
     if (session) {
         currentAdminSchool = session.school_college || '';
+        configureAttendanceResync(session.role);
         document.getElementById('adminLoginCard').style.display = 'none';
         document.getElementById('adminEnrollCard').style.display = 'block';
         const adminName = session.name || session.username;
@@ -718,6 +726,7 @@ function adminLogout() {
     document.getElementById('adminPass').value = '';
     resetAdminPassEye();
     document.getElementById('adminEnrollCard').style.display = 'none';
+    document.getElementById('attendanceResyncPanel').style.display = 'none';
     document.getElementById('adminLoginCard').style.display = 'block';
     if(document.getElementById('adminLoginErr')) document.getElementById('adminLoginErr').style.display = 'none';
     setTimeout(()=>{ try{ document.getElementById('adminUser').focus(); }catch(e){} }, 100);
@@ -952,6 +961,7 @@ async function verifyAdmin() {
             document.getElementById('adminLoginCard').style.display = 'none';
             document.getElementById('adminEnrollCard').style.display = 'block';
             document.getElementById('adminBadge').innerText = currentAdminSchool || 'PocketStore';
+            configureAttendanceResync(role);
             loadGroups();
             loadPocketStoreStaff();
         } else {
@@ -963,6 +973,60 @@ async function verifyAdmin() {
         btn.innerText = "Login";
         err.innerText = "Connection error";
         err.style.display = "block";
+    }
+}
+function configureAttendanceResync(role) {
+    const panel = document.getElementById('attendanceResyncPanel');
+    const dateInput = document.getElementById('attendanceResyncDate');
+    const now = new Date();
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    if (dateInput) {
+        dateInput.max = today;
+        if (!dateInput.value) dateInput.value = today;
+    }
+    if (panel) panel.style.display = ['admin', 'superadmin'].includes(String(role || '').toLowerCase()) ? 'block' : 'none';
+}
+async function resyncAttendanceDay() {
+    const dateInput = document.getElementById('attendanceResyncDate');
+    const button = document.getElementById('attendanceResyncBtn');
+    const status = document.getElementById('attendanceResyncStatus');
+    const date = dateInput.value;
+    if (!date) {
+        status.innerText = 'Select a date first.';
+        status.style.color = '#dc2626';
+        return;
+    }
+    if (!confirm(`Resync saved attendance for ${date} to PocketStore?`)) return;
+    const session = getKioskAdminSession();
+    if (!session) {
+        status.innerText = 'Please log in again.';
+        status.style.color = '#dc2626';
+        return;
+    }
+    const headers = {'Content-Type': 'application/json'};
+    if (session.api_key) headers['X-API-Key'] = session.api_key;
+    if (session.username) headers['X-Admin-User'] = session.username;
+    button.disabled = true;
+    button.innerText = 'Resyncing...';
+    status.innerText = 'Sending saved attendance...';
+    status.style.color = '#475569';
+    try {
+        const response = await fetch('/api/pocketstore/resync', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({date})
+        });
+        const result = await response.json();
+        if (!response.ok || !result.success) throw new Error(result.message || `Request failed (${response.status})`);
+        const summary = result.summary;
+        status.innerText = `Sent: ${summary.sent}, failed: ${summary.failed}, no employee ID: ${summary.skipped_no_emp_id}, no punches: ${summary.skipped_no_punch}.`;
+        status.style.color = summary.failed || summary.skipped_no_emp_id ? '#b45309' : '#15803d';
+    } catch (error) {
+        status.innerText = error.message || 'Resync failed. Please try again.';
+        status.style.color = '#dc2626';
+    } finally {
+        button.disabled = false;
+        button.innerText = 'Resync selected date';
     }
 }
 function startReg() {
@@ -2432,6 +2496,31 @@ def get_pocketstore_staff():
     except Exception as e:
         return jsonify({"success": False, "message": str(e), "staff": []}), 500
 
+@bp.route('/api/pocketstore/resync', methods=['POST'])
+def resync_pocketstore_attendance():
+    auth, err = get_request_auth()
+    if err:
+        return err
+    if auth.get("role") not in {"admin", "superadmin"}:
+        return jsonify({"success": False, "message": "Administrator access is required to resync attendance."}), 403
+
+    data = request.get_json(silent=True) or {}
+    date_str = data.get("date", "")
+    try:
+        selected_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "message": "A valid date in YYYY-MM-DD format is required."}), 400
+    if selected_date > datetime.now().date():
+        return jsonify({"success": False, "message": "Future dates cannot be resynced."}), 400
+
+    try:
+        from services.pocketstore_sync import sync_pocketstore_day
+        summary = sync_pocketstore_day(date_str)
+        return jsonify({"success": True, "summary": summary})
+    except Exception as e:
+        print(f"[{datetime.now()}] [PocketStore] Manual resync failed for {date_str}: {e}")
+        return jsonify({"success": False, "message": f"Resync failed: {e}"}), 500
+
 # Update employee metadata (group, ecn, company)
 @bp.route('/api/update_employee_meta', methods=['POST'])
 def update_employee_meta():
@@ -2992,32 +3081,43 @@ def api_login():
 
             # Ensure user exists in users_col with API key for session scoping
             try:
-                if users_col is not None:
-                    existing = users_col.find_one({"username": u_name})
-                    if existing:
-                        api_key = existing.get("api_key") or generate_company_key(school or u_name)
-                        users_col.update_one({"username": u_name}, {"$set": {
-                            "name": display_name,
-                            "school_college": school,
-                            "role": u_role,
-                            "api_key": api_key,
-                            "status": "active"
-                        }})
-                    else:
-                        api_key = generate_company_key(school or u_name)
-                        users_col.insert_one({
-                            "username": u_name,
-                            "name": display_name,
-                            "role": u_role,
-                            "school_college": school,
-                            "email": email,
-                            "status": "active",
-                            "api_key": api_key,
-                            "allowed_apis": "*"
-                        })
-                    user_info["api_key"] = api_key
+                if users_col is None:
+                    raise RuntimeError("Local user store is unavailable")
+
+                existing = users_col.find_one({"username": u_name})
+                if existing:
+                    api_key = existing.get("api_key") or generate_company_key(school or u_name)
+                    users_col.update_one({"username": u_name}, {"$set": {
+                        "name": display_name,
+                        "school_college": school,
+                        "role": u_role,
+                        "api_key": api_key,
+                        "status": "active"
+                    }})
+                else:
+                    api_key = generate_company_key(school or u_name)
+                    users_col.insert_one({
+                        "username": u_name,
+                        "password_hash": generate_password_hash(secrets.token_urlsafe(32)),
+                        "name": display_name,
+                        "role": u_role,
+                        "school_college": school,
+                        "email": email,
+                        "status": "active",
+                        "api_key": api_key,
+                        "allowed_apis": "*"
+                    })
+
+                saved_user = users_col.find_one({"username": u_name})
+                if not saved_user or not saved_user.get("api_key"):
+                    raise RuntimeError("Local user authentication record was not saved")
+                user_info["api_key"] = saved_user["api_key"]
             except Exception as u_err:
-                print(f"[PocketStore Login] Warning: users_col sync error (continuing): {u_err}")
+                print(f"[PocketStore Login] Local user provisioning failed: {u_err}")
+                return jsonify({
+                    "success": False,
+                    "message": "Could not create a local authentication key. Check the database connection and try again."
+                }), 503
 
             return jsonify(ps_res)
         elif ps_res and ps_res.get("raw") and (ps_res["raw"].get("status") in ["error", "fail"] or ps_res["raw"].get("success") is False):

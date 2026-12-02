@@ -47,7 +47,7 @@ def get_pocketstore_api_key():
 
 def get_pocketstore_device_id():
     """Retrieve default PocketStore device ID from environment."""
-    return os.getenv("POCKETSTORE_DEVICE_ID", "DEVICE-01").strip()
+    return os.getenv("POCKETSTORE_DEVICE_ID", "").strip()
 
 def get_pocketstore_login_url():
     """Retrieve PocketStore login API URL from environment or base URL."""
@@ -472,15 +472,22 @@ def send_pocketstore_device_punch(staff_id, branch, device_id, work_date,
     api_key   = os.getenv("POCKETSTORE_API_KEY", DEFAULT_API_KEY).strip()
 
     branch_str    = _branch_num(branch)
-    device_id_str = (device_id or os.getenv("POCKETSTORE_DEVICE_ID", DEFAULT_DEVICE_ID)).strip()
+    configured_device_id = os.getenv("POCKETSTORE_DEVICE_ID")
+    if device_id is not None and not device_id.strip():
+        device_id_str = ""
+    elif configured_device_id is not None and not configured_device_id.strip():
+        device_id_str = ""
+    else:
+        device_id_str = (device_id or configured_device_id or DEFAULT_DEVICE_ID).strip()
 
     payload = {
-        "device_id": device_id_str,
         "branch":    branch_str,
         "staff_id":  int(staff_id),
         "work_date": str(work_date),
         "source":    "biometric_scanner"
     }
+    if device_id_str:
+        payload["device_id"] = device_id_str
     # Only include punch fields that have an actual value
     if in_time:    payload["in_time"]    = str(in_time)
     if out_time:   payload["out_time"]   = str(out_time)
@@ -495,7 +502,7 @@ def send_pocketstore_device_punch(staff_id, branch, device_id, work_date,
 
     try:
         print(f"[{datetime.now()}] [PocketStore] Punching -> {punch_url} | "
-              f"device={device_id_str}, branch={branch_str}, staff_id={staff_id}, "
+              f"device={device_id_str or 'omitted'}, branch={branch_str}, staff_id={staff_id}, "
               f"date={work_date}, IN={in_time}, OUT={out_time}, "
               f"LUNCH_IN={lunch_in}, LUNCH_OUT={lunch_out}")
         resp = _get_http_session().post(punch_url, json=payload, headers=headers, timeout=15)
@@ -589,19 +596,29 @@ def sync_pocketstore_day(date_str=None):
     day_data = attendance_col.find_one({"date": date_str})
     if not day_data or not day_data.get("attendance"):
         print(f"[{datetime.now()}] [PocketStore] No attendance data for {date_str}.")
-        return
+        return {
+            "date": date_str,
+            "total": 0,
+            "sent": 0,
+            "failed": 0,
+            "skipped_no_emp_id": 0,
+            "skipped_no_punch": 0
+        }
 
     success_count = 0
     fail_count    = 0
+    skipped_no_emp_id = 0
+    skipped_no_punch = 0
+    attendance = day_data["attendance"]
 
-    for name, record in day_data["attendance"].items():
+    for name, record in attendance.items():
         info = resolve_emp_info(name)
         if not info or not info.get("emp_id"):
             print(f"[{datetime.now()}] [PocketStore] Skipping '{name}': no emp_id.")
+            skipped_no_emp_id += 1
             continue
 
         emp_id    = info["emp_id"]
-        device_id = info.get("device_id") or os.getenv("POCKETSTORE_DEVICE_ID", DEFAULT_DEVICE_ID)
         branch    = info.get("branch") or ""
 
         # Collect punch times from computed fields first, then history
@@ -610,22 +627,22 @@ def sync_pocketstore_day(date_str=None):
         lunch_in = record.get("LUNCH_IN") or None
         lunch_out = record.get("LUNCH_OUT") or None
 
-        if not (in_time or out_time or lunch_in or lunch_out):
-            for h in record.get("history", []):
-                m = h.get("mode", "")
-                t = h.get("time")
-                if m == "IN"        and not in_time:    in_time    = t
-                elif m == "OUT"     and not out_time:   out_time   = t
-                elif m == "LUNCH_IN"  and not lunch_in:   lunch_in   = t
-                elif m == "LUNCH_OUT" and not lunch_out:  lunch_out  = t
+        for h in record.get("history", []):
+            m = h.get("mode", "")
+            t = h.get("time")
+            if m == "IN"        and not in_time:    in_time    = t
+            elif m == "OUT"     and not out_time:   out_time   = t
+            elif m in ("LUNCH_IN", "BREAK_IN") and not lunch_in:   lunch_in   = t
+            elif m in ("LUNCH_OUT", "BREAK_OUT") and not lunch_out:  lunch_out  = t
 
-        if not (in_time or out_time):
+        if not (in_time or out_time or lunch_in or lunch_out):
+            skipped_no_punch += 1
             continue   # nothing to push
 
         ok = send_pocketstore_device_punch(
             staff_id  = emp_id,
             branch    = branch,
-            device_id = device_id,
+            device_id = "",
             work_date = date_str,
             in_time   = in_time,
             out_time  = out_time,
@@ -639,3 +656,11 @@ def sync_pocketstore_day(date_str=None):
 
     print(f"[{datetime.now()}] [PocketStore] Day sync complete for {date_str}: "
           f"{success_count} success, {fail_count} failed.")
+    return {
+        "date": date_str,
+        "total": len(attendance),
+        "sent": success_count,
+        "failed": fail_count,
+        "skipped_no_emp_id": skipped_no_emp_id,
+        "skipped_no_punch": skipped_no_punch
+    }
