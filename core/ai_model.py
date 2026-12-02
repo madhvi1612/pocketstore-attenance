@@ -58,6 +58,8 @@ from core.database import registered_faces_col
 def reload_brain():
     global _brain_loaded
     names, embs = [], []
+    state["known_names"] = []
+    state["known_embeddings"] = None
     # 1. Primary: Load from SQLite registered_faces (fast, reliable, no postgres dependency)
     if os.path.exists(DB_PATH):
         conn = None
@@ -88,16 +90,26 @@ def reload_brain():
         if conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT name, avg_embedding FROM employees WHERE is_active = 1")
-                for name, blob in cur.fetchall():
+                rows = cur.fetchall()
+                for row in rows:
+                    name = row.get("name") if isinstance(row, dict) else None
+                    blob = row.get("avg_embedding") if isinstance(row, dict) else None
                     if blob and name:
-                        names.append(name.strip())
-                        embs.append(pickle.loads(blob))
+                        try:
+                            embedding = pickle.loads(bytes(blob))
+                            if getattr(embedding, "shape", None) == (512,) or getattr(embedding, "size", 0) == 512:
+                                names.append(name.strip())
+                                embs.append(embedding)
+                            else:
+                                print(f"[MariaDB reload_brain] Invalid embedding shape for {name}")
+                        except Exception as emb_err:
+                            print(f"[MariaDB reload_brain] Could not decode embedding for {name}: {emb_err}")
             if names:
                 state["known_names"] = names
                 state["known_embeddings"] = np.array(embs) if embs else None
                 print(f"AI Brain Updated from DB: {len(names)} faces loaded.")
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[MariaDB reload_brain] {e}")
     finally:
         release_connection(conn)
         _brain_loaded = True

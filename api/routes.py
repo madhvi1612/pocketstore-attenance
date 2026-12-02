@@ -48,7 +48,7 @@ from email.mime.base import MIMEBase           #represents an attachment, such a
 from email import encoders                     #encodes email content for transmission
 
 from core.config import BASE_DIR, DB_PATH, LOG_FILE, AUTO_REPORT_DIR, ATTENDANCE_IMG_ROOT, STATIC_DIR, DATA_DIR  #processes arrays and compares facial embeddings
-from core.database import attendance_col, recipients_col, holidays_col, groups_col, registered_faces_col, users_col, db
+from core.database import attendance_col, recipients_col, holidays_col, groups_col, registered_faces_col, users_col, db, RECOGNITION_THRESHOLD
 import core.ai_model as ai                      #imports ai_model.py for face-recognition and embedding generation.    
 from core.time_utils import to_sec, format_sec, calculate_work_duration, get_enhanced_record       # time-related calculation utilities.
 from services.report_service import sync_test, check_and_send_daily_report   #daily-attendance report generation and email
@@ -1021,7 +1021,12 @@ async function action(type) {
                 image:imgData
             })
         });
-        const data=await res.json();
+        let data;
+        try {
+            data = await res.json();
+        } catch(e) {
+            throw new Error(`Server returned HTTP ${res.status}`);
+        }
         if(data.success) {
             stat.style.display = 'none';
             const ring = document.getElementById('faceGuideWrap');
@@ -1053,9 +1058,21 @@ async function action(type) {
                 setTimeout(openAdmin, 3000);
             }
         } else {
-            stat.innerText = data.message || "Unknown Face";
+            const diagnosticMessages = {
+                no_registered_faces: "No face is registered yet. Open Admin Settings to register an employee.",
+                face_not_recognized: "Face not recognized. Please register this face or improve camera lighting.",
+                no_face_found: "No face detected. Position your face inside the guide.",
+                spoof_detected: "Live face could not be verified. Look directly at the camera.",
+                already_scanned: "This employee was already scanned recently.",
+                face_save_failed: "Face registration could not be saved. Please try again.",
+                invalid_request: "The camera request was invalid. Please reopen the camera.",
+                image_decode_failed: "The camera image could not be read. Please try again.",
+                server_error: "The face service encountered an error. Please try again."
+            };
+            stat.innerText = diagnosticMessages[data.reason_code] || data.message || "Unknown Face";
             stat.style.display = 'inline-block';
-            if(data.message === "Unknown Face" || data.message === "Spoof Detected") {
+            if(["no_registered_faces", "face_not_recognized", "no_face_found", "spoof_detected", "face_save_failed", "invalid_request", "image_decode_failed", "server_error"].includes(data.reason_code) ||
+               data.message === "Unknown Face" || data.message === "Spoof Detected") {
                 const ring = document.getElementById('faceGuideWrap');
                 if(ring) {
                     ring.classList.add('error');
@@ -1067,7 +1084,7 @@ async function action(type) {
             }
         }
     } catch(e) {
-        stat.innerText="Error";
+        stat.innerText = e && e.message ? e.message : "Camera connection error";
         stat.style.display = 'inline-block';
     }
     proc=false;
@@ -1498,24 +1515,24 @@ def process():
     try:
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict):
-            return jsonify({"success": False, "message": "Invalid JSON body"}), 400
+            return jsonify({"success": False, "reason_code": "invalid_request", "message": "Invalid JSON body"}), 400
         action_type = data.get('type')
         raw_img = data.get('image', '')
         if not raw_img or ',' not in raw_img:
-            return jsonify({"success": False, "message": "No image data received"}), 400
+            return jsonify({"success": False, "reason_code": "invalid_request", "message": "No image data received"}), 400
         try:
             img_bytes = base64.b64decode(raw_img.split(',')[1])
             if not img_bytes:
-                return jsonify({"success": False, "message": "Empty image data"}), 400
+                return jsonify({"success": False, "reason_code": "image_decode_failed", "message": "Empty image data"}), 400
             frame = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
             if frame is None or frame.size == 0:
-                return jsonify({"success": False, "message": "Could not decode camera image"}), 400
+                return jsonify({"success": False, "reason_code": "image_decode_failed", "message": "Could not decode camera image"}), 400
         except Exception as img_err:
-            return jsonify({"success": False, "message": f"Image decoding error: {img_err}"}), 400
+            return jsonify({"success": False, "reason_code": "image_decode_failed", "message": f"Image decoding error: {img_err}"}), 400
 
         faces = ai.face_app.get(frame)
         if not faces:
-            return jsonify({"success": False, "message": "No Face Found"}), 200
+            return jsonify({"success": False, "reason_code": "no_face_found", "message": "No Face Found"}), 200
         face = sorted(faces, key=lambda x: (x.bbox[2]-x.bbox[0])*(x.bbox[3]-x.bbox[1]), reverse=True)[0]    #select largest face
 
         # checks whether the detected face appears genuine
@@ -1530,7 +1547,7 @@ def process():
                 print(f"🔍 [LIVENESS] 2.7x: {p27[1]:.4f} | 4.0x: {p40[1]:.4f}")
                 if p27[1] < 0.7 or p40[1] < 0.7:
                     print(f"❌ [SPOOF REJECTED] Low scores: {p27[1]:.4f}, {p40[1]:.4f}")
-                    return jsonify({"success": False, "message": "Spoof Detected"})
+                    return jsonify({"success": False, "reason_code": "spoof_detected", "message": "Spoof Detected"})
             except Exception as se:
                 print(f"[WARN] Liveness check skipped: {se}")
 
@@ -1580,8 +1597,13 @@ def process():
             if registered_faces_col is not None:
                 try:
                     registered_faces_col.update_one({"name": name}, {"$set": saved_doc}, upsert=True)
+                    emp_doc_after_save = registered_faces_col.find_one({"name": name})
+                    maria_saved = bool(emp_doc_after_save and emp_doc_after_save.get("avg_embedding"))
                 except Exception as pg_err:
                     print(f"[WARN] PostgreSQL write skipped (offline): {pg_err}")
+                    maria_saved = False
+            else:
+                maria_saved = False
 
             # Sync to SQLite if file exists
             if os.path.exists(DB_PATH):
@@ -1600,8 +1622,19 @@ def process():
                     """, (name, pickle.dumps(face.normed_embedding), today_date, branch_val or school_college, emp_group, str(emp_id_val) if emp_id_val else emp_ecn, int(emp_id_val) if emp_id_val else None, device_id_val, branch_val))
                     conn.commit()
                     conn.close()
+                    sqlite_saved = True
                 except Exception as sq_err:
                     print(f"[SQLite] Save error: {sq_err}")
+                    sqlite_saved = False
+            else:
+                sqlite_saved = False
+
+            if not maria_saved and not sqlite_saved:
+                return jsonify({
+                    "success": False,
+                    "reason_code": "face_save_failed",
+                    "message": "Face registration could not be saved"
+                }), 500
 
             ai.reload_brain()
             return jsonify({
@@ -1611,23 +1644,37 @@ def process():
                 "emp_id": str(emp_id_val or emp_ecn or ""),
                 "group_name": emp_group, 
                 "ecn_code": emp_ecn,
+                "saved_locations": {
+                    "mariadb": maria_saved,
+                    "sqlite": sqlite_saved
+                },
+                "registered_face_count": len(ai.state["known_names"]),
                 "voice": True
             })
         
         # Check whether registered faces exist (ensure lazy load under WSGI)
         ai.ensure_brain_loaded()
         if ai.state["known_embeddings"] is None or len(ai.state["known_embeddings"]) == 0:
-            return jsonify({"success": False, "message": "No Registered Faces Found"})
+            return jsonify({
+                "success": False,
+                "reason_code": "no_registered_faces",
+                "message": "No Registered Faces Found"
+            })
 
         scores = np.dot(ai.state["known_embeddings"], face.normed_embedding)    #Match the scanned face with registered faces
         best = np.argmax(scores)
         
         # Check if the best match is above the threshold
-        if scores[best] > 0.60:
+        best_similarity = float(scores[best])
+        if best_similarity > RECOGNITION_THRESHOLD:
             match = ai.state["known_names"][best].strip()
             now = time.time()
             if now - ai.state["last_punch_timestamps"].get(match, 0) < 10:
-                return jsonify({"success": False, "message": "Already Scanned"})   #Prevent duplicate attendance scans
+                return jsonify({
+                    "success": False,
+                    "reason_code": "already_scanned",
+                    "message": "Already Scanned"
+                })   #Prevent duplicate attendance scans
             ai.state["last_punch_timestamps"][match] = now
             
             # Record the attendance event in PostgreSQL / MongoDB
@@ -1750,14 +1797,22 @@ def process():
             })
 
         # handles unknown face
-        return jsonify({"success": False, "message": "Unknown Face"})
+        best_match_name = ai.state["known_names"][best].strip() if len(ai.state["known_names"]) > best else ""
+        return jsonify({
+            "success": False,
+            "reason_code": "face_not_recognized",
+            "message": "Unknown Face",
+            "best_match_name": best_match_name,
+            "best_similarity": round(best_similarity, 4),
+            "threshold": RECOGNITION_THRESHOLD
+        })
 
     except HTTPException as he:
-        return jsonify({"success": False, "message": he.description}), he.code
+        return jsonify({"success": False, "reason_code": "invalid_request", "message": he.description}), he.code
     except Exception as e:
         import traceback
         traceback.print_exc()
-        return jsonify({"success": False, "message": f"Server Error: {str(e)}"}), 500
+        return jsonify({"success": False, "reason_code": "server_error", "message": f"Server Error: {str(e)}"}), 500
 
 
 # edit an employee's attendance record, restrict HR from changing attendance timings, and change an employee's name across SQLite and MongoDB.
