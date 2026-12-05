@@ -111,7 +111,3 @@ def startup_catchup():
 
     # 2. Check Discrepancy Alert
     check_and_send_missing_punches()
-    
-    # 3. Process Failed Live Syncs immediately on startup
-    from services.report_service import process_failed_syncs
-    process_failed_syncs()

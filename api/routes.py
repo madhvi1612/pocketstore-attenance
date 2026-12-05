@@ -48,10 +48,10 @@ from email.mime.base import MIMEBase           #represents an attachment, such a
 from email import encoders                     #encodes email content for transmission
 
 from core.config import BASE_DIR, DB_PATH, LOG_FILE, AUTO_REPORT_DIR, ATTENDANCE_IMG_ROOT, STATIC_DIR, DATA_DIR  #processes arrays and compares facial embeddings
-from core.database import attendance_col, recipients_col, holidays_col, groups_col, registered_faces_col, users_col, db, RECOGNITION_THRESHOLD
+from core.database import attendance_col, recipients_col, holidays_col, groups_col, registered_faces_col, users_col, db, RECOGNITION_THRESHOLD, is_mariadb_ready
 import core.ai_model as ai                      #imports ai_model.py for face-recognition and embedding generation.    
 from core.time_utils import to_sec, format_sec, calculate_work_duration, get_enhanced_record       # time-related calculation utilities.
-from services.report_service import sync_test, check_and_send_daily_report   #daily-attendance report generation and email
+from services.report_service import check_and_send_daily_report   #daily-attendance report generation and email
 from services.pocketstore_sync import sync_punch_event
 
 bp = Blueprint('api', __name__)      #creates a Flask Blueprint named api that allows you to organize routes separately from your main Flask application.
@@ -447,6 +447,24 @@ html, body { height:100%; min-height:100dvh; width:100%; overflow-x:hidden; over
 .card { background:#fff; padding:30px 24px; border-radius:36px; width:100%; max-width:400px; text-align:center; box-shadow:var(--clay-shadow); }
 input { width:100%; padding:20px; border-radius:20px; border:none; background:#f1f5f9; box-shadow:var(--clay-inset); font-size:18px; margin:20px 0; text-align:center; outline:none; }
 .btn { width:100%; padding:20px; background:var(--primary); color:#fff; border:none; border-radius:20px; font-weight:800; cursor:pointer; }
+.staff-dd-wrap { position:relative; width:100%; margin:6px 0 6px; }
+.staff-dd-btn { width:100%; padding:13px 40px 13px 14px; border-radius:14px; border:1.5px solid #bae6fd; background:#f0f9ff; font-size:13px; font-weight:700; color:#0369a1; text-align:left; cursor:pointer; display:flex; align-items:center; justify-content:space-between; outline:none; transition:border-color 0.15s ease, box-shadow 0.15s ease; }
+.staff-dd-btn.open { border-color:#0284c7; box-shadow:0 0 0 3px rgba(2,132,199,0.12); background:#fff; }
+.staff-dd-btn-text { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding-right:18px; }
+.staff-dd-clear { position:absolute; right:34px; top:50%; transform:translateY(-50%); width:22px; height:22px; border-radius:50%; background:#e2e8f0; color:#64748b; font-size:12px; font-weight:800; display:none; align-items:center; justify-content:center; cursor:pointer; z-index:2; }
+.staff-dd-arrow { position:absolute; right:12px; top:50%; transform:translateY(-50%); pointer-events:none; color:#0369a1; transition:transform 0.15s ease; }
+.staff-dd-wrap.is-open .staff-dd-arrow { transform:translateY(-50%) rotate(180deg); }
+.staff-dd-panel { position:absolute; left:0; right:0; top:calc(100% + 6px); background:#ffffff; border:1.5px solid #bae6fd; border-radius:16px; box-shadow:0 12px 28px rgba(15,23,42,0.16); z-index:50; display:none; flex-direction:column; overflow:hidden; }
+.staff-dd-panel.open { display:flex; }
+.staff-dd-search-box { position:relative; padding:8px; background:#f8fafc; border-bottom:1px solid #e2e8f0; }
+.staff-dd-search-input { width:100%; margin:0 !important; padding:10px 34px 10px 12px !important; border-radius:10px !important; border:1px solid #cbd5e1 !important; background:#ffffff !important; box-shadow:none !important; font-size:13px !important; font-weight:600; color:#1e293b; text-align:left !important; outline:none; }
+.staff-dd-search-input:focus { border-color:#0284c7 !important; }
+.staff-dd-list { max-height:210px; overflow-y:auto; -webkit-overflow-scrolling:touch; padding:4px; }
+.staff-dd-item { padding:10px 12px; border-radius:10px; font-size:13px; font-weight:700; color:#1e293b; cursor:pointer; display:flex; align-items:center; gap:8px; transition:background 0.12s ease; }
+.staff-dd-item:hover { background:#f0f9ff; color:#0369a1; }
+.staff-dd-item.selected { background:#e0f2fe; color:#0369a1; }
+.staff-dd-id { font-size:11px; font-weight:800; color:#0284c7; background:#e0f2fe; padding:2px 7px; border-radius:6px; flex-shrink:0; }
+.staff-dd-empty { padding:14px 12px; font-size:12px; font-weight:700; color:#94a3b8; text-align:center; }
 </style></head><body>
 <div class="kiosk-page">
   <header class="kiosk-header">
@@ -532,17 +550,26 @@ input { width:100%; padding:20px; border-radius:20px; border:none; background:#f
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
     <label style="font-size:11px;font-weight:800;color:#0284c7;text-transform:uppercase;letter-spacing:0.5px;">PocketStore Staff</label>
     <div style="display:flex;gap:4px;align-items:center;">
-      <input type="text" id="kioskDeviceId" placeholder="DEVICE-01" value="DEVICE-01" style="width:85px;padding:4px 6px;margin:0;font-size:11px;font-weight:700;border-radius:8px;border:1px solid #cbd5e1;background:#fff;text-align:center;" onchange="loadPocketStoreStaff()">
+      <input type="text" id="kioskDeviceId" placeholder="DEVICE-01" value="DEVICE-01" style="width:92px;padding:4px 8px;margin:0;border-radius:8px;font-size:11px;font-weight:700;text-align:center;">
       <button type="button" onclick="loadPocketStoreStaff()" style="background:#0284c7;color:#fff;border:none;border-radius:8px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;">Load</button>
     </div>
   </div>
-  <div style="position:relative;margin:6px 0 10px;">
-    <input type="text" id="staffSearchInput" placeholder="🔍 Search by ID or Name..." oninput="filterStaffList()" onkeydown="if(event.key==='Enter') selectFirstStaffOption()" autocomplete="off" autocorrect="off" autocapitalize="none" style="width:100%;margin:0;padding:12px 38px 12px 14px;border-radius:14px;border:1.5px solid #bae6fd;background:#ffffff;box-shadow:inset 2px 2px 5px rgba(0,0,0,0.03);font-size:13px;font-weight:600;color:#1e293b;outline:none;text-align:left;">
-    <span id="clearStaffSearchBtn" onclick="clearStaffSearch()" title="Clear search" style="position:absolute;right:10px;top:50%;transform:translateY(-50%);cursor:pointer;color:#94a3b8;font-size:14px;font-weight:800;display:none;width:24px;height:24px;line-height:24px;text-align:center;border-radius:50%;background:#f1f5f9;">✕</span>
+  <div id="staffDropdownWrap" class="staff-dd-wrap">
+    <button type="button" id="staffDropdownBtn" class="staff-dd-btn" onclick="toggleStaffDropdown(event)">
+      <span id="staffDropdownText" class="staff-dd-btn-text">-- Choose PocketStore Employee --</span>
+    </button>
+    <span id="clearStaffSelectionBtn" class="staff-dd-clear" onclick="clearStaffSelection(event)" title="Clear selection">✕</span>
+    <svg class="staff-dd-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+    <div id="staffDropdownPanel" class="staff-dd-panel" onclick="event.stopPropagation()">
+      <div class="staff-dd-search-box">
+        <input type="text" id="staffSearchInput" class="staff-dd-search-input" placeholder="🔍 Search by ID or Name..." oninput="filterStaffList()" onkeydown="handleStaffSearchKey(event)" autocomplete="off" autocorrect="off" autocapitalize="none">
+        <span id="clearStaffSearchBtn" onclick="clearStaffSearch(event)" title="Clear search" style="position:absolute;right:14px;top:50%;transform:translateY(-50%);cursor:pointer;color:#94a3b8;font-size:13px;font-weight:800;display:none;width:22px;height:22px;line-height:22px;text-align:center;border-radius:50%;background:#f1f5f9;">✕</span>
+      </div>
+      <div id="staffDropdownList" class="staff-dd-list">
+        <div class="staff-dd-empty">Loading staff...</div>
+      </div>
+    </div>
   </div>
-  <select id="pocketStaffSelect" style="width:100%;padding:12px 14px;border-radius:14px;border:1px solid #bae6fd;background:#f0f9ff;font-size:13px;font-weight:700;color:#0369a1;outline:none;cursor:pointer;" onchange="onSelectPocketStaff()">
-    <option value="">-- Choose PocketStore Employee --</option>
-  </select>
   <div style="display:flex;justify-content:space-between;align-items:center;margin-top:5px;padding:0 2px;">
     <div id="kioskBranchLabel" style="font-size:11px;font-weight:700;color:#0284c7;"></div>
     <div id="staffCountBadge" style="font-size:11px;font-weight:700;color:#64748b;"></div>
@@ -600,24 +627,111 @@ input { width:100%; padding:20px; border-radius:20px; border:none; background:#f
     <div id="scanResultCard">
       <h2 id="scannedEmpName"></h2>
       <p id="scannedStatusText">Marked attendance</p>
-      <div class="success-check-badge">
+      <div id="scanResultBadge" class="success-check-badge">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
       </div>
     </div>
-    <div id="status">Ready...</div>
+    <div id="status">Scanning...</div>
     <div class="cam-brand-footer" style="display:flex;justify-content:center;"><span style="background:rgba(255,255,255,0.92);padding:4px 12px;border-radius:12px;display:inline-flex;align-items:center;box-shadow:0 2px 10px rgba(0,0,0,0.35);"><img src="/static/pocketstore_logo.png" alt="PocketStore" style="height:18px;width:auto;object-fit:contain;"></span></div>
   </div>
 </div>
 <script>
 function updateClock() { const now = new Date(); let h=now.getHours(), m=now.getMinutes(), ap=h>=12?'PM':'AM'; h=h%12||12; m=m<10?'0'+m:m; document.getElementById('time').innerHTML=`${h}:${m}<span>${ap}</span>`; document.getElementById('date').innerText=now.toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}); const ct=document.getElementById('camTime'); if(ct) ct.innerText=`${h}:${m} ${ap}`; } setInterval(updateClock,1000); updateClock();
-let isCam=false, proc=false, mode='IN', kMode='scan', stream=null, currentAdminSchool='', regAttempts=0; const video=document.getElementById('video'), stat=document.getElementById('status');
-function speak(t) { window.speechSynthesis.speak(new SpeechSynthesisUtterance(t)); }
+let isCam=false, proc=false, scanLocked=false, mode='IN', kMode='scan', stream=null, currentAdminSchool='', regAttempts=0, scanTimer=null, camSessionId=0, lastGuidanceMsg='', lastGuidanceAt=0, notRegAttempts=0, spoofAttempts=0; const video=document.getElementById('video'), stat=document.getElementById('status');
+const CHECK_ICON_SVG = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+const ALERT_ICON_SVG = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+function clearScanTimer() {
+    if(scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+}
+function scheduleNextScan(delayMs = 1500) {
+    clearScanTimer();
+    if(!isCam || scanLocked || kMode !== 'scan') return;
+    const sess = camSessionId;
+    scanTimer = setTimeout(() => {
+        if(isCam && !proc && !scanLocked && kMode === 'scan' && sess === camSessionId) {
+            action('scan');
+        }
+    }, delayMs);
+}
+function speak(t) {
+    try {
+        if(window.speechSynthesis && t) {
+            window.speechSynthesis.cancel();
+            window.speechSynthesis.speak(new SpeechSynthesisUtterance(t));
+        }
+    } catch(e) {}
+}
+function speakGuidance(t) {
+    if(!t || !window.speechSynthesis) return;
+    const now = Date.now();
+    if(window.speechSynthesis.speaking) return;
+    if(t === lastGuidanceMsg && (now - lastGuidanceAt) < 3500) return;
+    lastGuidanceMsg = t;
+    lastGuidanceAt = now;
+    try {
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(new SpeechSynthesisUtterance(t));
+    } catch(e) {}
+}
+function speakAndFinish(text, sessionAtStart, onDone) {
+    let finished = false;
+    let speechDone = false;
+    let minTimeDone = false;
+    let safetyTimer = null;
+    let minTimer = null;
+
+    const complete = () => {
+        if(finished) return;
+        if(speechDone && minTimeDone) {
+            finished = true;
+            if(safetyTimer) clearTimeout(safetyTimer);
+            if(minTimer) clearTimeout(minTimer);
+            if(sessionAtStart === camSessionId && typeof onDone === 'function') {
+                onDone();
+            }
+        }
+    };
+
+    minTimer = setTimeout(() => {
+        minTimeDone = true;
+        complete();
+    }, 1800);
+
+    const maxWait = Math.min(6000, Math.max(3200, ((text || '').length * 95) + 1200));
+    safetyTimer = setTimeout(() => {
+        speechDone = true;
+        minTimeDone = true;
+        complete();
+    }, maxWait);
+
+    try {
+        if(window.speechSynthesis && text) {
+            window.speechSynthesis.cancel();
+            const utter = new SpeechSynthesisUtterance(text);
+            utter.onend = () => { speechDone = true; complete(); };
+            utter.onerror = () => { speechDone = true; complete(); };
+            window.speechSynthesis.speak(utter);
+        } else {
+            speechDone = true;
+            complete();
+        }
+    } catch(e) {
+        speechDone = true;
+        complete();
+    }
+}
 function resetCamUI() {
     const resCard = document.getElementById('scanResultCard');
     if(resCard) resCard.style.display = 'none';
     const ring = document.getElementById('faceGuideWrap');
     if(ring) { ring.classList.remove('success', 'error'); }
-    if(stat) { stat.style.display = 'inline-block'; stat.innerText = 'Ready...'; }
+    const badge = document.getElementById('scanResultBadge');
+    if(badge) {
+        badge.style.background = '#10b981';
+        badge.style.boxShadow = '0 4px 18px rgba(16,185,129,0.65)';
+        badge.innerHTML = CHECK_ICON_SVG;
+    }
+    if(stat) { stat.style.display = 'inline-block'; stat.innerText = 'Scanning...'; }
 }
 async function startCam() {
     try {
@@ -637,7 +751,8 @@ async function startCam() {
         video.muted = true;
         video.playsInline = true;
         try { await video.play(); } catch(pErr) {}
-        stat.innerText = "Ready...";
+        stat.innerText = "Scanning...";
+        return true;
     } catch(e) {
         console.error("Camera Error detail:", e);
         if(e.message === "HTTP_BLOCKED" || !window.isSecureContext) {
@@ -649,10 +764,32 @@ async function startCam() {
         } else {
             stat.innerText = "Camera Error: " + (e.message || e.name || "Blocked");
         }
+        return false;
     }
 }
-function setMode(m) { mode=m; kMode='scan'; isCam=true; resetCamUI(); document.getElementById('cameraContainer').style.display='flex'; stat.innerText="Opening camera..."; startCam(); }
-function closeCam() { isCam=false; document.getElementById('cameraContainer').style.display='none'; if(stream) { try{stream.getTracks().forEach(t=>t.stop());}catch(e){} stream=null; } resetCamUI(); }
+async function setMode(m) {
+    camSessionId++;
+    clearScanTimer();
+    try { if(window.speechSynthesis) { window.speechSynthesis.cancel(); window.speechSynthesis.resume(); } } catch(e) {}
+    mode=m; kMode='scan'; isCam=true; proc=false; scanLocked=false; lastGuidanceMsg=''; lastGuidanceAt=0; notRegAttempts=0; spoofAttempts=0;
+    resetCamUI();
+    document.getElementById('cameraContainer').style.display='flex';
+    stat.innerText="Scanning...";
+    const sess = camSessionId;
+    const camOk = await startCam();
+    if(camOk && isCam && !scanLocked && kMode==='scan' && sess === camSessionId) {
+        scheduleNextScan(900);
+    }
+}
+function closeCam() {
+    camSessionId++;
+    clearScanTimer();
+    isCam=false; proc=false; scanLocked=false; lastGuidanceMsg=''; lastGuidanceAt=0; notRegAttempts=0; spoofAttempts=0;
+    try { if(window.speechSynthesis) window.speechSynthesis.cancel(); } catch(e) {}
+    document.getElementById('cameraContainer').style.display='none';
+    if(stream) { try{stream.getTracks().forEach(t=>t.stop());}catch(e){} stream=null; }
+    resetCamUI();
+}
 function getKioskAdminSession() {
     try {
         const s = localStorage.getItem('vibeid_kiosk_admin');
@@ -702,11 +839,11 @@ function openAdmin() {
         if(sInp) sInp.value = '';
         const clrBtn = document.getElementById('clearStaffSearchBtn');
         if(clrBtn) clrBtn.style.display = 'none';
-        selectedPocketStaff = null;
+        clearStaffSelection();
+        closeStaffDropdown();
         loadGroups();
         loadPocketStoreStaff();
         document.getElementById('admin').style.display = 'flex';
-        setTimeout(()=>{ try{ if(sInp) sInp.focus(); }catch(e){} }, 120);
     } else {
         document.getElementById('adminUser').value = '';
         document.getElementById('adminPass').value = '';
@@ -717,7 +854,7 @@ function openAdmin() {
         setTimeout(()=>{ try{ document.getElementById('adminUser').focus(); }catch(e){} }, 100);
     }
 }
-function closeAdmin() { document.getElementById('admin').style.display='none'; }
+function closeAdmin() { closeStaffDropdown(); document.getElementById('admin').style.display='none'; }
 function adminLogout() {
     localStorage.removeItem('vibeid_kiosk_admin');
     currentAdminSchool = '';
@@ -767,6 +904,7 @@ async function loadGroups() {
 }
 let selectedPocketStaff = null;
 let allPocketStaff = [];
+let filteredPocketStaff = [];
 let currentStaffBranch = '';
 
 // Format branch label: "2" -> "Branch 2", "branch 2" -> "Branch 2", "All Organizations" -> "All Branches"
@@ -777,45 +915,141 @@ function fmtBranch(b) {
     return bl.startsWith('branch') ? String(b).trim() : `Branch ${String(b).trim()}`;
 }
 
+function openStaffDropdown() {
+    const wrap = document.getElementById('staffDropdownWrap');
+    const btn = document.getElementById('staffDropdownBtn');
+    const panel = document.getElementById('staffDropdownPanel');
+    const sInp = document.getElementById('staffSearchInput');
+    if(wrap) wrap.classList.add('is-open');
+    if(btn) btn.classList.add('open');
+    if(panel) panel.classList.add('open');
+    setTimeout(() => { try { if(sInp) sInp.focus(); } catch(e) {} }, 50);
+}
+
+function closeStaffDropdown() {
+    const wrap = document.getElementById('staffDropdownWrap');
+    const btn = document.getElementById('staffDropdownBtn');
+    const panel = document.getElementById('staffDropdownPanel');
+    if(wrap) wrap.classList.remove('is-open');
+    if(btn) btn.classList.remove('open');
+    if(panel) panel.classList.remove('open');
+}
+
+function toggleStaffDropdown(e) {
+    if(e) e.stopPropagation();
+    const panel = document.getElementById('staffDropdownPanel');
+    if(panel && panel.classList.contains('open')) {
+        closeStaffDropdown();
+    } else {
+        openStaffDropdown();
+    }
+}
+
+document.addEventListener('click', (e) => {
+    const wrap = document.getElementById('staffDropdownWrap');
+    if(wrap && !wrap.contains(e.target)) {
+        closeStaffDropdown();
+    }
+});
+
+function selectPocketStaffItem(info) {
+    selectedPocketStaff = info;
+    const nameInput = document.getElementById('name');
+    if(nameInput) nameInput.value = info ? info.name : '';
+    const txt = document.getElementById('staffDropdownText');
+    const clrSel = document.getElementById('clearStaffSelectionBtn');
+    const err = document.getElementById('adminEnrollErr');
+    if(err) err.style.display = 'none';
+    if(info) {
+        if(txt) txt.innerText = `[${info.emp_id}] ${info.name}`;
+        if(clrSel) clrSel.style.display = 'flex';
+    } else {
+        if(txt) txt.innerText = '-- Choose PocketStore Employee --';
+        if(clrSel) clrSel.style.display = 'none';
+    }
+    closeStaffDropdown();
+    const sInp = document.getElementById('staffSearchInput');
+    const q = (sInp ? sInp.value : '').trim();
+    renderStaffOptions(filteredPocketStaff.length || q ? filteredPocketStaff : allPocketStaff, q);
+}
+
+function clearStaffSelection(e) {
+    if(e) e.stopPropagation();
+    selectedPocketStaff = null;
+    const nameInput = document.getElementById('name');
+    if(nameInput) nameInput.value = '';
+    const txt = document.getElementById('staffDropdownText');
+    if(txt) txt.innerText = '-- Choose PocketStore Employee --';
+    const clrSel = document.getElementById('clearStaffSelectionBtn');
+    if(clrSel) clrSel.style.display = 'none';
+    const sInp = document.getElementById('staffSearchInput');
+    const q = (sInp ? sInp.value : '').trim();
+    renderStaffOptions(filteredPocketStaff.length || q ? filteredPocketStaff : allPocketStaff, q);
+}
+
 function renderStaffOptions(list, query = '') {
-    const sel = document.getElementById('pocketStaffSelect');
+    const listEl = document.getElementById('staffDropdownList');
     const devInput = document.getElementById('kioskDeviceId');
     const dev = (devInput ? devInput.value : 'DEVICE-01').trim() || 'DEVICE-01';
     const branchLabel = document.getElementById('kioskBranchLabel');
     const badge = document.getElementById('staffCountBadge');
-    
-    if(!sel) return;
-    sel.innerHTML = '';
-    
+
+    filteredPocketStaff = Array.isArray(list) ? list : [];
     if(branchLabel) branchLabel.innerText = fmtBranch(currentStaffBranch);
-    if(badge) badge.innerText = `${list.length} employee${list.length === 1 ? '' : 's'}${query ? ' found' : ''}`;
-    
-    const defOpt = document.createElement('option');
-    defOpt.value = "";
-    defOpt.innerText = list.length === 0 ? '-- No matching employee found --' : (query ? `-- ${list.length} Found (Choose) --` : '-- Choose PocketStore Employee --');
-    sel.appendChild(defOpt);
-    
-    let matchedSelected = false;
-    list.forEach(s => {
-        const opt = document.createElement('option');
-        const sName = (s.name || '').trim();
-        // Use staff's own branch field if available; fallback to currentStaffBranch
-        const sBranch = (s.branch || currentStaffBranch || '').trim();
-        opt.value = JSON.stringify({ emp_id: s.emp_id, name: sName, branch: sBranch, device_id: dev });
-        opt.innerText = `[${s.emp_id}] ${sName}`;
-        if(selectedPocketStaff && selectedPocketStaff.emp_id == s.emp_id) {
-            opt.selected = true;
-            matchedSelected = true;
-        }
-        sel.appendChild(opt);
-    });
-    
-    if(!matchedSelected && query && list.length > 0) {
-        sel.selectedIndex = 1;
-        onSelectPocketStaff();
-    } else if(!matchedSelected && !query) {
-        onSelectPocketStaff();
+    if(badge) badge.innerText = `${filteredPocketStaff.length} employee${filteredPocketStaff.length === 1 ? '' : 's'}${query ? ' found' : ''}`;
+
+    if(!listEl) return;
+    listEl.innerHTML = '';
+
+    if(filteredPocketStaff.length === 0) {
+        const emptyDiv = document.createElement('div');
+        emptyDiv.className = 'staff-dd-empty';
+        emptyDiv.innerText = 'No matching employee found';
+        listEl.appendChild(emptyDiv);
+        return;
     }
+
+    filteredPocketStaff.forEach(s => {
+        const sName = (s.name || '').trim();
+        const sBranch = (s.branch || currentStaffBranch || '').trim();
+        const info = { emp_id: s.emp_id, name: sName, branch: sBranch, device_id: dev };
+
+        const item = document.createElement('div');
+        item.className = 'staff-dd-item';
+        if(selectedPocketStaff && selectedPocketStaff.emp_id == s.emp_id) {
+            item.classList.add('selected');
+        }
+
+        const leftWrap = document.createElement('div');
+        leftWrap.style.cssText = 'display:flex;flex-direction:column;min-width:0;flex:1;';
+
+        const nameSpan = document.createElement('span');
+        nameSpan.style.cssText = 'font-weight:700;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+        nameSpan.innerText = sName;
+
+        const subSpan = document.createElement('span');
+        subSpan.style.cssText = 'font-size:11px;color:#64748b;margin-top:2px;';
+        subSpan.innerText = `ID: ${s.emp_id || ''}${sBranch ? ' • ' + fmtBranch(sBranch) : ''}`;
+
+        leftWrap.appendChild(nameSpan);
+        leftWrap.appendChild(subSpan);
+
+        const statusBadge = document.createElement('span');
+        const isReg = Boolean(s.is_registered);
+        statusBadge.innerText = isReg ? 'Registered' : 'New';
+        statusBadge.style.cssText = isReg
+            ? 'font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px;background:#dcfce7;color:#15803d;flex-shrink:0;margin-left:8px;'
+            : 'font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px;background:#e0e7ff;color:#4338ca;flex-shrink:0;margin-left:8px;';
+
+        item.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;';
+        item.appendChild(leftWrap);
+        item.appendChild(statusBadge);
+        item.onclick = (ev) => {
+            ev.stopPropagation();
+            selectPocketStaffItem(info);
+        };
+        listEl.appendChild(item);
+    });
 }
 
 function filterStaffList() {
@@ -823,22 +1057,23 @@ function filterStaffList() {
     const q = (inp ? inp.value : '').trim().toLowerCase();
     const clearBtn = document.getElementById('clearStaffSearchBtn');
     if(clearBtn) clearBtn.style.display = q ? 'block' : 'none';
-    
+
     if(!q) {
         renderStaffOptions(allPocketStaff);
         return;
     }
-    
+
     const filtered = allPocketStaff.filter(s => {
         const idStr = String(s.emp_id || '').toLowerCase();
         const nameStr = String(s.name || '').toLowerCase();
         return idStr.includes(q) || nameStr.includes(q);
     });
-    
+
     renderStaffOptions(filtered, q);
 }
 
-function clearStaffSearch() {
+function clearStaffSearch(e) {
+    if(e) e.stopPropagation();
     const inp = document.getElementById('staffSearchInput');
     if(inp) {
         inp.value = '';
@@ -847,11 +1082,24 @@ function clearStaffSearch() {
     filterStaffList();
 }
 
-function selectFirstStaffOption() {
-    const sel = document.getElementById('pocketStaffSelect');
-    if(sel && sel.options.length > 1) {
-        sel.selectedIndex = 1;
-        onSelectPocketStaff();
+function handleStaffSearchKey(e) {
+    if(e.key === 'Escape') {
+        closeStaffDropdown();
+        return;
+    }
+    if(e.key === 'Enter') {
+        e.preventDefault();
+        if(filteredPocketStaff.length > 0) {
+            const s = filteredPocketStaff[0];
+            const devInput = document.getElementById('kioskDeviceId');
+            const dev = (devInput ? devInput.value : 'DEVICE-01').trim() || 'DEVICE-01';
+            selectPocketStaffItem({
+                emp_id: s.emp_id,
+                name: (s.name || '').trim(),
+                branch: (s.branch || currentStaffBranch || '').trim(),
+                device_id: dev
+            });
+        }
     }
 }
 
@@ -863,10 +1111,9 @@ async function loadPocketStoreStaff() {
     currentStaffBranch = branchParam || '';
     const devInput = document.getElementById('kioskDeviceId');
     const dev = (devInput ? devInput.value : 'DEVICE-01').trim() || 'DEVICE-01';
-    const sel = document.getElementById('pocketStaffSelect');
+    const listEl = document.getElementById('staffDropdownList');
     const branchLabel = document.getElementById('kioskBranchLabel');
-    if(!sel) return;
-    sel.innerHTML = '<option value="">Loading staff...</option>';
+    if(listEl) listEl.innerHTML = '<div class="staff-dd-empty">Loading staff...</div>';
     // Show branch label immediately while loading
     if(branchLabel) branchLabel.innerText = fmtBranch(currentStaffBranch);
     try {
@@ -880,7 +1127,10 @@ async function loadPocketStoreStaff() {
         const data = await res.json();
         if (data.success && Array.isArray(data.staff) && data.staff.length > 0) {
             allPocketStaff = data.staff;
-            // Keep currentStaffBranch from session (already set above), don't overwrite with numeric data.branch
+            if(selectedPocketStaff) {
+                const stillExists = allPocketStaff.find(s => s.emp_id == selectedPocketStaff.emp_id);
+                if(!stillExists) clearStaffSelection();
+            }
             const searchInp = document.getElementById('staffSearchInput');
             const q = (searchInp ? searchInp.value : '').trim();
             if(q) {
@@ -890,30 +1140,30 @@ async function loadPocketStoreStaff() {
             }
         } else {
             allPocketStaff = [];
-            sel.innerHTML = `<option value="">${data.message || 'No staff found for this branch'}</option>`;
+            filteredPocketStaff = [];
+            clearStaffSelection();
+            if(listEl) {
+                listEl.innerHTML = '';
+                const emptyDiv = document.createElement('div');
+                emptyDiv.className = 'staff-dd-empty';
+                emptyDiv.innerText = data.message || 'No staff found for this branch';
+                listEl.appendChild(emptyDiv);
+            }
             if(branchLabel) branchLabel.innerText = fmtBranch(currentStaffBranch);
             const badge = document.getElementById('staffCountBadge');
             if(badge) badge.innerText = '0 employees';
         }
     } catch(e) {
         allPocketStaff = [];
-        sel.innerHTML = `<option value="">Error loading staff (${e.message || 'connection'})</option>`;
+        filteredPocketStaff = [];
+        if(listEl) {
+            listEl.innerHTML = '';
+            const emptyDiv = document.createElement('div');
+            emptyDiv.className = 'staff-dd-empty';
+            emptyDiv.innerText = `Error loading staff (${e.message || 'connection'})`;
+            listEl.appendChild(emptyDiv);
+        }
     }
-}
-function onSelectPocketStaff() {
-    const sel = document.getElementById('pocketStaffSelect');
-    if (!sel || !sel.value) { 
-        selectedPocketStaff = null;
-        const nameInput = document.getElementById('name');
-        if(nameInput) nameInput.value = '';
-        return; 
-    }
-    try {
-        const info = JSON.parse(sel.value);
-        selectedPocketStaff = info;
-        const nameInput = document.getElementById('name');
-        if(nameInput) nameInput.value = info.name;
-    } catch(e) {}
 }
 async function verifyAdmin() {
     const u = document.getElementById('adminUser').value.trim();
@@ -1032,37 +1282,52 @@ async function resyncAttendanceDay() {
 function startReg() {
     const nameVal = document.getElementById('name').value.trim();
     const err = document.getElementById('adminEnrollErr');
-    if(!nameVal) {
-        if(err) { err.innerText = "Please select a PocketStore employee from the list"; err.style.display = "block"; }
+    if(!selectedPocketStaff || !nameVal) {
+        if(err) { err.innerText = "Please select a PocketStore employee from the dropdown"; err.style.display = "block"; }
         return;
     }
     if(err) err.style.display = "none";
     closeAdmin();
+    camSessionId++;
+    clearScanTimer();
     kMode='register';
     isCam=true;
+    proc=false;
+    scanLocked=false;
+    lastGuidanceMsg=''; lastGuidanceAt=0; notRegAttempts=0; spoofAttempts=0;
     resetCamUI();
     regAttempts=0;
     document.getElementById('cameraContainer').style.display='flex';
-    stat.innerText = "Opening camera...";
+    stat.innerText = "Scanning...";
+    const sess = camSessionId;
     startCam();
-    setTimeout(()=>action('register'), 2500);
+    setTimeout(()=>{ if(isCam && kMode==='register' && sess===camSessionId) action('register'); }, 2500);
 }
 async function action(type) {
-    if(!isCam || proc) return;
+    if(!isCam || proc || scanLocked) return;
+    const sess = camSessionId;
     if(!video.videoWidth || !video.videoHeight) {
-        setTimeout(() => action(type), 500);
+        if(type === 'register') {
+            setTimeout(() => { if(isCam && kMode==='register' && sess===camSessionId) action('register'); }, 500);
+        } else {
+            scheduleNextScan(400);
+        }
         return;
     }
     proc=true;
-    stat.innerText = type === 'register' ? "Scanning face..." : "Scanning...";
+    stat.innerText = "Scanning...";
     const canvas=document.createElement('canvas');
     canvas.width=video.videoWidth;
     canvas.height=video.videoHeight;
     canvas.getContext('2d').drawImage(video,0,0);
-    const imgData = canvas.toDataURL('image/jpeg', 0.6);
+    const imgData = canvas.toDataURL('image/jpeg', 0.85);
     if(!imgData || imgData === 'data:,' || imgData.length < 50) {
         proc = false;
-        setTimeout(() => action(type), 500);
+        if(type === 'register') {
+            setTimeout(() => { if(isCam && kMode==='register' && sess===camSessionId) action('register'); }, 500);
+        } else {
+            scheduleNextScan(400);
+        }
         return;
     }
     try {
@@ -1091,10 +1356,35 @@ async function action(type) {
         } catch(e) {
             throw new Error(`Server returned HTTP ${res.status}`);
         }
-        if(data.success) {
+        if(!isCam || sess !== camSessionId) {
+            proc = false;
+            return;
+        }
+        if(data.success || data.stop_scan) {
+            // Lock scanning immediately so standing in front of camera while waiting for sound
+            // never triggers "Scanning..." or "Already Scanned".
+            scanLocked = true;
+            notRegAttempts = 0;
+            spoofAttempts = 0;
+            clearScanTimer();
             stat.style.display = 'none';
             const ring = document.getElementById('faceGuideWrap');
-            if(ring) { ring.classList.remove('error'); ring.classList.add('success'); }
+            const badge = document.getElementById('scanResultBadge');
+            if(ring) {
+                ring.classList.remove('success', 'error');
+                ring.classList.add(data.success ? 'success' : 'error');
+            }
+            if(badge) {
+                if(data.success) {
+                    badge.style.background = '#10b981';
+                    badge.style.boxShadow = '0 4px 18px rgba(16,185,129,0.65)';
+                    badge.innerHTML = CHECK_ICON_SVG;
+                } else {
+                    badge.style.background = '#f43f5e';
+                    badge.style.boxShadow = '0 4px 18px rgba(244,63,94,0.65)';
+                    badge.innerHTML = ALERT_ICON_SVG;
+                }
+            }
             const resCard = document.getElementById('scanResultCard');
             const nameEl = document.getElementById('scannedEmpName');
             const subEl = document.getElementById('scannedStatusText');
@@ -1104,7 +1394,9 @@ async function action(type) {
                 nameEl.innerText = disp;
             }
             if(subEl) {
-                if(type === 'register') {
+                if(!data.success) {
+                    subEl.innerText = data.status_label || data.message || 'Scan Notice';
+                } else if(type === 'register') {
                     subEl.innerText = 'Face Registered Successfully';
                 } else {
                     let statusLabel = 'Marked attendance';
@@ -1116,44 +1408,84 @@ async function action(type) {
                 }
             }
             if(resCard) resCard.style.display = 'flex';
-            speak(data.message);
-            setTimeout(closeCam, 2800);
-            if(type === 'register' && getKioskAdminSession()) {
-                setTimeout(openAdmin, 3000);
-            }
-        } else {
-            const diagnosticMessages = {
-                no_registered_faces: "No face is registered yet. Open Admin Settings to register an employee.",
-                face_not_recognized: "Face not recognized. Please register this face or improve camera lighting.",
-                no_face_found: "No face detected. Position your face inside the guide.",
-                spoof_detected: "Live face could not be verified. Look directly at the camera.",
-                already_scanned: "This employee was already scanned recently.",
-                face_save_failed: "Face registration could not be saved. Please try again.",
-                invalid_request: "The camera request was invalid. Please reopen the camera.",
-                image_decode_failed: "The camera image could not be read. Please try again.",
-                server_error: "The face service encountered an error. Please try again."
-            };
-            stat.innerText = diagnosticMessages[data.reason_code] || data.message || "Unknown Face";
-            stat.style.display = 'inline-block';
-            if(["no_registered_faces", "face_not_recognized", "no_face_found", "spoof_detected", "face_save_failed", "invalid_request", "image_decode_failed", "server_error"].includes(data.reason_code) ||
-               data.message === "Unknown Face" || data.message === "Spoof Detected") {
-                const ring = document.getElementById('faceGuideWrap');
-                if(ring) {
-                    ring.classList.add('error');
-                    setTimeout(() => { if(ring) ring.classList.remove('error'); }, 1200);
+            proc = false;
+            speakAndFinish(data.message, sess, () => {
+                closeCam();
+                if(type === 'register' && data.success && getKioskAdminSession()) {
+                    setTimeout(openAdmin, 200);
                 }
+            });
+            return;
+        } else {
+            let nextDelay = 1500;
+            if(data.message === "Spoof Detected") {
+                notRegAttempts = 0;
+                spoofAttempts++;
+                if(spoofAttempts < 2) {
+                    // Wait for consecutive frame confirmation to avoid false spoof alerts on live faces
+                    stat.innerText = "Scanning...";
+                    nextDelay = 700;
+                } else {
+                    stat.innerText = "Spoof Detected";
+                    const ring = document.getElementById('faceGuideWrap');
+                    if(ring) {
+                        ring.classList.add('error');
+                        setTimeout(() => { if(ring) ring.classList.remove('error'); }, 1200);
+                    }
+                    if(data.voice && (data.speech || data.message)) {
+                        speakGuidance(data.speech || data.message);
+                    }
+                }
+            } else if(data.not_registered || data.message === "Not Registered") {
+                spoofAttempts = 0;
+                notRegAttempts++;
+                const isBorderline = (typeof data.score === 'number' && data.score >= 0.45 && notRegAttempts < 2);
+                if(isBorderline) {
+                    stat.innerText = "Scanning...";
+                } else {
+                    stat.innerText = "Not Registered";
+                    const ring = document.getElementById('faceGuideWrap');
+                    if(ring) {
+                        ring.classList.add('error');
+                        setTimeout(() => { if(ring) ring.classList.remove('error'); }, 1200);
+                    }
+                    if(data.voice && (data.speech || data.message)) {
+                        speakGuidance(data.speech || data.message);
+                    }
+                }
+            } else {
+                notRegAttempts = 0;
+                spoofAttempts = 0;
+                stat.innerText = "Scanning...";
             }
+            stat.style.display = 'inline-block';
+            if(data.voice && data.guidance && (data.speech || data.message)) {
+                speakGuidance(data.speech || data.message);
+            }
+            proc = false;
             if(type === 'register') {
-                setTimeout(() => { if(isCam && kMode==='register') action('register'); }, 2000);
+                setTimeout(() => { if(isCam && !scanLocked && kMode==='register' && sess===camSessionId) action('register'); }, data.message === "Spoof Detected" && spoofAttempts < 2 ? 1000 : 2000);
+            } else {
+                scheduleNextScan(nextDelay);
             }
+            return;
         }
     } catch(e) {
-        stat.innerText = e && e.message ? e.message : "Camera connection error";
+        if(!isCam || sess !== camSessionId) {
+            proc = false;
+            return;
+        }
+        stat.innerText = e && e.message ? e.message : "Scanning...";
         stat.style.display = 'inline-block';
+        proc = false;
+        if(type === 'register') {
+            setTimeout(() => { if(isCam && !scanLocked && kMode==='register' && sess===camSessionId) action('register'); }, 2000);
+        } else {
+            scheduleNextScan(1500);
+        }
+        return;
     }
-    proc=false;
 }
-setInterval(()=>{ if(isCam && !proc && kMode==='scan') action('scan'); }, 2000);
 
 // Progressive Web App (PWA) Logic
 if ('serviceWorker' in navigator) {
@@ -1573,6 +1905,84 @@ def get_employee_history():
         "reg_date": reg_date
     })
 
+def _has_mode_today(rec, target_mode):
+    """Return True if an employee attendance record already contains target_mode for the day."""
+    if not isinstance(rec, dict):
+        return False
+    mode_key = str(target_mode or "").strip().upper()
+    val = str(rec.get(mode_key) or "").strip()
+    if val and val not in ("-", "--:--", "--:--:--", "None", "null"):
+        return True
+    for ev in (rec.get("history") or []):
+        if isinstance(ev, dict) and str(ev.get("mode") or "").strip().upper() == mode_key:
+            return True
+    return False
+
+
+def _get_today_attendance_record(day_data, emp_name):
+    """Find an employee's attendance entry in day_data, tolerating trailing spaces or case differences."""
+    att = day_data.get("attendance", {}) if isinstance(day_data, dict) else {}
+    if not isinstance(att, dict):
+        return {}
+    if emp_name in att and isinstance(att[emp_name], dict):
+        return att[emp_name]
+    emp_lower = emp_name.strip().lower()
+    for k, v in att.items():
+        if isinstance(k, str) and k.strip().lower() == emp_lower and isinstance(v, dict):
+            return v
+    return {}
+
+
+def _has_mode_csv_today(emp_name, today_str, target_mode):
+    """Offline fallback check against LOG_FILE when MariaDB is unavailable."""
+    if not os.path.exists(LOG_FILE):
+        return False
+    emp_lower = emp_name.strip().lower()
+    mode_upper = str(target_mode or "").strip().upper()
+    try:
+        with open(LOG_FILE, 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                parts = [p.strip() for p in line.strip().split(',')]
+                if len(parts) >= 4 and parts[0] == today_str and parts[2].lower() == emp_lower and parts[3].upper() == mode_upper:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_spoof_detected(frame, face, img_w, img_h):
+    """Run MiniFASNetV2 (2.7x) & MiniFASNetV1SE (4.0x) on a centered square-padded face crop."""
+    if not (ai.spoof_v2 and ai.spoof_v1):
+        return False
+    try:
+        x1, y1, x2, y2 = map(int, face.bbox)
+        w, h = x2 - x1, y2 - y1
+        cx, cy = x1 + w // 2, y1 + h // 2
+        def get_p(model, scale):
+            side = max(1, int(max(w, h) * (scale / 2.0)))
+            tx1, ty1, tx2, ty2 = cx - side, cy - side, cx + side, cy + side
+            pl = max(0, -tx1); pt = max(0, -ty1)
+            pr = max(0, tx2 - img_w); pb = max(0, ty2 - img_h)
+            sub = frame[max(0, ty1):min(img_h, ty2), max(0, tx1):min(img_w, tx2)]
+            crop = cv2.copyMakeBorder(sub, pt, pb, pl, pr, cv2.BORDER_REPLICATE) if (pl or pt or pr or pb) else sub
+            blob = cv2.resize(crop, (80, 80)).astype(np.float32)
+            blob = np.expand_dims(blob.transpose(2, 0, 1), axis=0)
+            out = model.run(None, {ai.spoof_input_name: blob})[0]
+            exp = np.exp(out[0] - np.max(out[0]))
+            return exp / exp.sum()
+        p27, p40 = get_p(ai.spoof_v2, 2.7), get_p(ai.spoof_v1, 4.0)
+        combined = p27 + p40
+        pred_label = int(np.argmax(combined))
+        avg_live = float((p27[1] + p40[1]) / 2.0)
+        print(f"🔍 [LIVENESS] 2.7x: {p27[1]:.4f} | 4.0x: {p40[1]:.4f} | avg: {avg_live:.4f} | label: {pred_label}")
+        if pred_label != 1 or avg_live < 0.40:
+            print(f"❌ [SPOOF REJECTED] Low scores: {p27[1]:.4f}, {p40[1]:.4f} (avg={avg_live:.4f}, label={pred_label})")
+            return True
+    except Exception as se:
+        print(f"[WARN] Liveness check skipped: {se}")
+    return False
+
+
 #It accepts an image from a mobile or web scanner, detects a face, checks whether it is a real face
 @bp.route('/process', methods=['POST'])          # Receive the image and request data
 def process():
@@ -1599,21 +2009,42 @@ def process():
             return jsonify({"success": False, "reason_code": "no_face_found", "message": "No Face Found"}), 200
         face = sorted(faces, key=lambda x: (x.bbox[2]-x.bbox[0])*(x.bbox[3]-x.bbox[1]), reverse=True)[0]    #select largest face
 
-        # checks whether the detected face appears genuine
-        if ai.spoof_v2 and ai.spoof_v1:
-            try:
-                x1, y1, x2, y2 = map(int, face.bbox); w, h = x2-x1, y2-y1; cx, cy = x1+w//2, y1+h
-                def get_p(model, scale):
-                    side = int(max(w, h) * (scale / 2.0)); nx1, ny1 = max(0, cx-side), max(0, cy-side); nx2, ny2 = min(frame.shape[1], cx+side), min(frame.shape[0], cy+side)
-                    blob = cv2.resize(frame[ny1:ny2, nx1:nx2], (80, 80)).astype(np.float32); blob = np.expand_dims(blob.transpose(2, 0, 1), axis=0)
-                    out = model.run(None, {ai.spoof_input_name: blob})[0]; exp = np.exp(out[0] - np.max(out[0])); return exp / exp.sum()
-                p27, p40 = get_p(ai.spoof_v2, 2.7), get_p(ai.spoof_v1, 4.0)
-                print(f"🔍 [LIVENESS] 2.7x: {p27[1]:.4f} | 4.0x: {p40[1]:.4f}")
-                if p27[1] < 0.7 or p40[1] < 0.7:
-                    print(f"❌ [SPOOF REJECTED] Low scores: {p27[1]:.4f}, {p40[1]:.4f}")
-                    return jsonify({"success": False, "reason_code": "spoof_detected", "message": "Spoof Detected"})
-            except Exception as se:
-                print(f"[WARN] Liveness check skipped: {se}")
+        # Ignore weak/blurry non-face detections (e.g., when moving phone in another direction)
+        if float(getattr(face, 'det_score', 1.0) or 1.0) < 0.55:
+            return jsonify({"success": False, "message": "No Face Found"}), 200
+
+        # Check face distance using bounding box size relative to camera frame
+        img_h, img_w = frame.shape[:2]
+        fx1, fy1, fx2, fy2 = map(float, face.bbox)
+        fw, fh = max(0.0, fx2 - fx1), max(0.0, fy2 - fy1)
+        min_dim = float(max(1, min(img_w, img_h)))
+        face_ratio = max(fw, fh) / min_dim
+        touches_edge = (fx1 <= 4 or fy1 <= 4 or fx2 >= img_w - 4 or fy2 >= img_h - 4)
+
+        if face_ratio < 0.22:
+            return jsonify({
+                "success": False,
+                "voice": True,
+                "guidance": "COME_CLOSER",
+                "message": "Too far, please come closer."
+            })
+        if face_ratio > 0.74 or (touches_edge and face_ratio > 0.58):
+            return jsonify({
+                "success": False,
+                "voice": True,
+                "guidance": "MOVE_BACK",
+                "message": "Too close, please move back."
+            })
+
+        # Check liveness/anti-spoofing for any detected face (registered, unregistered, or during enrollment)
+        if _is_spoof_detected(frame, face, img_w, img_h):
+            return jsonify({
+                "success": False,
+                "voice": True,
+                "spoof": True,
+                "message": "Spoof Detected",
+                "speech": "Spoof detected. Please use a live face."
+            })
 
         # register face in the database
         if action_type == 'register':
@@ -1624,10 +2055,17 @@ def process():
             group_name = data.get('group_name', '').strip() or 'Default'
             today_date = datetime.now().strftime('%Y-%m-%d')
 
+            emp_id_val = data.get('emp_id')
+            device_id_val = (data.get('device_id') or '').strip() or 'DEVICE-01'
+            branch_val = (data.get('branch') or '').strip()
+
             emp_doc = None
             if registered_faces_col is not None:
                 try:
-                    emp_doc = registered_faces_col.find_one({"name": name})
+                    if emp_id_val:
+                        emp_doc = registered_faces_col.find_one({"emp_id": int(emp_id_val)})
+                    if not emp_doc:
+                        emp_doc = registered_faces_col.find_one({"name": name})
                 except Exception:
                     emp_doc = None
 
@@ -1640,10 +2078,6 @@ def process():
                     emp_ecn = get_next_group_ecn(group_name) if group_name != 'Default' else ""
                 except Exception:
                     emp_ecn = ""
-
-            emp_id_val = data.get('emp_id')
-            device_id_val = (data.get('device_id') or '').strip() or 'DEVICE-01'
-            branch_val = (data.get('branch') or '').strip()
 
             saved_doc = {
                 "name": name,
@@ -1660,8 +2094,9 @@ def process():
             }
             if registered_faces_col is not None:
                 try:
-                    registered_faces_col.update_one({"name": name}, {"$set": saved_doc}, upsert=True)
-                    emp_doc_after_save = registered_faces_col.find_one({"name": name})
+                    upsert_filter = {"emp_id": int(emp_id_val)} if emp_id_val else {"name": name}
+                    registered_faces_col.update_one(upsert_filter, {"$set": saved_doc}, upsert=True)
+                    emp_doc_after_save = registered_faces_col.find_one(upsert_filter)
                     maria_saved = bool(emp_doc_after_save and emp_doc_after_save.get("avg_embedding"))
                 except Exception as pg_err:
                     print(f"[WARN] PostgreSQL write skipped (offline): {pg_err}")
@@ -1679,7 +2114,10 @@ def process():
                             conn.commit()
                         except: pass
 
-                    conn.execute("DELETE FROM registered_faces WHERE name = ?", (name,))
+                    if emp_id_val:
+                        conn.execute("DELETE FROM registered_faces WHERE emp_id = ?", (int(emp_id_val),))
+                    else:
+                        conn.execute("DELETE FROM registered_faces WHERE name = ?", (name,))
                     conn.execute("""
                         INSERT INTO registered_faces (name, avg_embedding, registration_date, school_college, group_name, ecn_code, is_active, leave_date, emp_id, device_id, branch)
                         VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?)
@@ -1721,30 +2159,102 @@ def process():
         if ai.state["known_embeddings"] is None or len(ai.state["known_embeddings"]) == 0:
             return jsonify({
                 "success": False,
+                "not_registered": True,
                 "reason_code": "no_registered_faces",
-                "message": "No Registered Faces Found"
+                "message": "Not Registered",
+                "voice": True,
+                "speech": "You are not registered."
             })
 
         scores = np.dot(ai.state["known_embeddings"], face.normed_embedding)    #Match the scanned face with registered faces
         best = np.argmax(scores)
+        best_score = float(scores[best])
         
         # Check if the best match is above the threshold
-        best_similarity = float(scores[best])
-        if best_similarity > RECOGNITION_THRESHOLD:
+        if best_score > 0.60:
             match = ai.state["known_names"][best].strip()
-            now = time.time()
-            if now - ai.state["last_punch_timestamps"].get(match, 0) < 10:
-                return jsonify({
-                    "success": False,
-                    "reason_code": "already_scanned",
-                    "message": "Already Scanned"
-                })   #Prevent duplicate attendance scans
-            ai.state["last_punch_timestamps"][match] = now
-            
-            # Record the attendance event in PostgreSQL / MongoDB
-            mode = data.get('mode', 'IN')
+            known_emp_ids = ai.state.get("known_emp_ids") or []
+            matched_emp_id = known_emp_ids[best] if best < len(known_emp_ids) else ""
+            mode = (data.get('mode') or 'IN').strip().upper()
             today = datetime.now().strftime('%Y-%m-%d')
             t_str = datetime.now().strftime('%H:%M:%S')
+
+            # Fetch employee metadata early so validation responses also include employee ID
+            emp_match_doc = None
+            if registered_faces_col is not None:
+                try:
+                    if matched_emp_id and str(matched_emp_id).isdigit():
+                        emp_match_doc = registered_faces_col.find_one({"emp_id": int(matched_emp_id)})
+                    if not emp_match_doc:
+                        emp_match_doc = registered_faces_col.find_one({"name": match.strip()})
+                except Exception: emp_match_doc = None
+            emp_group = emp_match_doc.get("group_name", "Default") if emp_match_doc else "Default"
+            emp_id_display = str(matched_emp_id or "")
+            if emp_match_doc:
+                emp_id_display = str(emp_match_doc.get("emp_id") or emp_match_doc.get("ecn_code") or emp_id_display)
+            if not emp_id_display and os.path.exists(DB_PATH):
+                try:
+                    conn = sqlite3.connect(DB_PATH)
+                    c = conn.cursor()
+                    c.execute("SELECT emp_id, ecn_code FROM registered_faces WHERE name = ?", (match.strip(),))
+                    row = c.fetchone()
+                    if row:
+                        emp_id_display = str(row[0] or row[1] or "")
+                    conn.close()
+                except Exception: pass
+
+            # Check existing attendance for today before recording any new punch
+            existing_day_data = {}
+            if attendance_col is not None:
+                try:
+                    existing_day_data = attendance_col.find_one({"date": today}) or {}
+                except Exception:
+                    existing_day_data = {}
+            existing_rec = _get_today_attendance_record(existing_day_data, match)
+            has_mode = {
+                m: _has_mode_today(existing_rec, m) or (not is_mariadb_ready() and _has_mode_csv_today(match, today, m))
+                for m in ('IN', 'LUNCH_IN', 'LUNCH_OUT', 'OUT')
+            }
+
+            def _scan_notice(code, status_label, message):
+                return jsonify({
+                    "success": False,
+                    "stop_scan": True,
+                    "code": code,
+                    "name": match,
+                    "emp_id": emp_id_display,
+                    "mode": mode,
+                    "status_label": status_label,
+                    "message": message,
+                    "voice": True
+                })
+
+            # Prerequisite sequence rules: Check-In before Lunch/Out, and no Lunch/Out after Check-Out
+            if mode in ('OUT', 'LUNCH_IN', 'LUNCH_OUT') and not has_mode['IN']:
+                return _scan_notice("CHECK_IN_FIRST", "Please Check In First", f"{match}, please check in first.")
+
+            if has_mode['OUT'] and mode in ('OUT', 'LUNCH_IN', 'LUNCH_OUT'):
+                return _scan_notice("ALREADY_CHECKED_OUT", "Already Checked Out Today", f"{match}, you have already checked out today.")
+
+            if mode == 'LUNCH_OUT' and not has_mode['LUNCH_IN']:
+                return _scan_notice("LUNCH_IN_FIRST", "Please Lunch In First", f"{match}, please lunch in first.")
+
+            # Once-per-day rule for every attendance process (IN, LUNCH_IN, LUNCH_OUT, OUT)
+            already_done_rules = {
+                'IN':        ("ALREADY_CHECKED_IN",  "Already Checked In Today",  f"{match}, you have already checked in today."),
+                'LUNCH_IN':  ("ALREADY_LUNCH_IN",    "Already Lunch In Today",    f"{match}, you have already done lunch in today."),
+                'LUNCH_OUT': ("ALREADY_LUNCH_OUT",   "Already Lunch Out Today",   f"{match}, you have already done lunch out today."),
+                'OUT':       ("ALREADY_CHECKED_OUT", "Already Checked Out Today", f"{match}, you have already checked out today."),
+            }
+            if mode in already_done_rules and has_mode.get(mode):
+                code, status_label, msg = already_done_rules[mode]
+                return _scan_notice(code, status_label, msg)
+
+            now = time.time()
+            punch_key = f"{match}:{mode}"
+            if now - ai.state["last_punch_timestamps"].get(punch_key, 0) < 10:
+                return jsonify({"success": False, "message": "Already Scanned"})   #Prevent duplicate attendance scans
+            ai.state["last_punch_timestamps"][punch_key] = now
 
             if attendance_col is not None:
                 try:
@@ -1758,27 +2268,6 @@ def process():
                     day_data = attendance_col.find_one({"date": today}) or {}
                 except Exception: day_data = {}
             rec = (day_data.get("attendance", {}) if isinstance(day_data, dict) else {}).get(match, {})
-
-            # Calculate real work duration and extract the perfectly deduped times
-            emp_match_doc = None
-            if registered_faces_col is not None:
-                try:
-                    emp_match_doc = registered_faces_col.find_one({"name": match.strip()})
-                except Exception: emp_match_doc = None
-            emp_group = emp_match_doc.get("group_name", "Default") if emp_match_doc else "Default"
-            emp_id_display = ""
-            if emp_match_doc:
-                emp_id_display = str(emp_match_doc.get("emp_id") or emp_match_doc.get("ecn_code") or "")
-            if not emp_id_display and os.path.exists(DB_PATH):
-                try:
-                    conn = sqlite3.connect(DB_PATH)
-                    c = conn.cursor()
-                    c.execute("SELECT emp_id, ecn_code FROM registered_faces WHERE name = ?", (match.strip(),))
-                    row = c.fetchone()
-                    if row:
-                        emp_id_display = str(row[0] or row[1] or "")
-                    conn.close()
-                except Exception: pass
 
             # group can determine the shift start time, required working duration, and other attendance rules
             saved_rules = rec.get("group_rules") if isinstance(rec, dict) else None
@@ -1860,15 +2349,29 @@ def process():
                 "voice": True
             })
 
-        # handles unknown face
-        best_match_name = ai.state["known_names"][best].strip() if len(ai.state["known_names"]) > best else ""
+        # handles unknown face (give distance guidance if face was borderline too far or too close)
+        if face_ratio < 0.34:
+            return jsonify({
+                "success": False,
+                "voice": True,
+                "guidance": "COME_CLOSER",
+                "message": "Too far, please come closer."
+            })
+        if face_ratio > 0.62:
+            return jsonify({
+                "success": False,
+                "voice": True,
+                "guidance": "MOVE_BACK",
+                "message": "Too close, please move back."
+            })
         return jsonify({
             "success": False,
+            "not_registered": True,
             "reason_code": "face_not_recognized",
-            "message": "Unknown Face",
-            "best_match_name": best_match_name,
-            "best_similarity": round(best_similarity, 4),
-            "threshold": RECOGNITION_THRESHOLD
+            "score": round(best_score, 4),
+            "message": "Not Registered",
+            "voice": True,
+            "speech": "You are not registered."
         })
 
     except HTTPException as he:
@@ -2492,6 +2995,37 @@ def get_pocketstore_staff():
     try:
         from services.pocketstore_sync import fetch_pocketstore_staff
         res = fetch_pocketstore_staff(device_id=device_id, branch=branch)
+        if res.get("success") and isinstance(res.get("staff"), list):
+            reg_emp_ids = set()
+            reg_names = set()
+            if registered_faces_col is not None:
+                try:
+                    for doc in registered_faces_col.find({}, {"emp_id": 1, "ecn_code": 1, "name": 1}):
+                        if doc.get("emp_id") is not None:
+                            reg_emp_ids.add(str(doc.get("emp_id")).strip())
+                        if doc.get("ecn_code"):
+                            reg_emp_ids.add(str(doc.get("ecn_code")).strip())
+                        if doc.get("name"):
+                            reg_names.add(str(doc.get("name")).strip().lower())
+                except Exception:
+                    pass
+            elif os.path.exists(DB_PATH):
+                try:
+                    conn = sqlite3.connect(DB_PATH)
+                    for r in conn.execute("SELECT emp_id, ecn_code, name FROM registered_faces WHERE is_active = 1").fetchall():
+                        if r[0] is not None:
+                            reg_emp_ids.add(str(r[0]).strip())
+                        if r[1]:
+                            reg_emp_ids.add(str(r[1]).strip())
+                        if r[2]:
+                            reg_names.add(str(r[2]).strip().lower())
+                    conn.close()
+                except Exception:
+                    pass
+            for s in res["staff"]:
+                eid = str(s.get("emp_id") or "").strip()
+                sname = str(s.get("name") or "").strip().lower()
+                s["is_registered"] = (eid in reg_emp_ids) if eid else (sname in reg_names)
         return jsonify(res)
     except Exception as e:
         return jsonify({"success": False, "message": str(e), "staff": []}), 500
@@ -4049,7 +4583,7 @@ def api_auth_reset_password():
 # from core.database import attendance_col, recipients_col, holidays_col, groups_col, registered_faces_col, users_col, db
 # import core.ai_model as ai                      #imports ai_model.py for face-recognition and embedding generation.    
 # from core.time_utils import to_sec, format_sec, calculate_work_duration, get_enhanced_record       # time-related calculation utilities.
-# from services.report_service import sync_test, check_and_send_daily_report   #daily-attendance report generation and email
+# from services.report_service import check_and_send_daily_report   #daily-attendance report generation and email
 # import live_external_sync         #sync with external systems
 from services.pocketstore_sync import sync_punch_event
 
@@ -4997,7 +5531,7 @@ from services.pocketstore_sync import sync_punch_event
 #         "reg_date": reg_date
 #     })
 
-# #It accepts an image from a mobile or web scanner, detects a face, checks whether it is a real face
+#It accepts an image from a mobile or web scanner, detects a face, checks whether it is a real face
 # @bp.route('/process', methods=['POST'])          # Receive the image and request data
 # def process():
 #     try:

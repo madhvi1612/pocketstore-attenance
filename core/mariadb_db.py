@@ -737,7 +737,13 @@ class MariaDBEmployeesCollection:
                 if not set_clauses:
                     return
 
-                if "name" in filter_spec:
+                if "emp_id" in filter_spec and filter_spec["emp_id"] is not None:
+                    where_clause = "emp_id = %s"
+                    params.append(int(filter_spec["emp_id"]))
+                elif "ecn_code" in filter_spec and filter_spec["ecn_code"]:
+                    where_clause = "ecn_code = %s"
+                    params.append(str(filter_spec["ecn_code"]))
+                elif "name" in filter_spec:
                     where_clause = "LOWER(TRIM(name)) = LOWER(TRIM(%s))"
                     params.append(str(filter_spec["name"]))
                 elif "_id" in filter_spec:

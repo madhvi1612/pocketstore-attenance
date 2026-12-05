@@ -2,7 +2,6 @@ import os
 import json
 import sqlite3
 import smtplib
-import requests
 from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -40,52 +39,6 @@ def _get_employees_meta():
     return {}
 
 
-
-#sends attendance punch data to a live server using a secure API, handling network failures by saving failed attempts locally
-def sync_test(name, mode, time, date, total_work, status_type, image_base64=None, filename=None):
-    live_base = os.getenv("LIVE_SYNC_URL", "https://mega4dx.megascale.co.in/backend/api/attendance")
-    secret = os.getenv("LIVE_SYNC_SECRET", "LOCAL_TEST_KEY")
-    url = f"{live_base}/sync-scan"
-    payload = {
-        "secret": secret,
-        "name": name, "mode": mode, "time": time, 
-        "date": date, "total_work": total_work, "status_type": status_type,
-        "imageBase64": image_base64, "filename": filename
-    }
-    try:
-        response = requests.post(url, json=payload, timeout=30)
-        if response.status_code != 200:
-            print(f"Live server sync returned status {response.status_code}: {response.text}")
-            _save_failed_sync(payload)
-        else:
-            print("Live server sync successful!")
-    except Exception as e:
-        print("Live sync connection error during face recognition scan:", e)
-        _save_failed_sync(payload)
-
-#Saves failed sync attempts to a local JSON file for later retry
-def _save_failed_sync(payload):
-    failed_file = os.path.join(DATA_DIR, ".failed_syncs.json")
-    try:
-        queue = []
-        if os.path.exists(failed_file):
-            try:
-                with open(failed_file, 'r', encoding='utf-8') as f:
-                    queue = json.load(f)
-                if not isinstance(queue, list):
-                    queue = []
-            except Exception:
-                queue = []
-        queue.append(payload)
-        with open(failed_file, 'w', encoding='utf-8') as f:
-            json.dump(queue, f, indent=2)
-    except Exception as e:
-        print(f"Failed to save failed sync payload: {e}")
-
-#attempts to resend any previously failed attendance syncs to the live server, cleaning up the local cache upon success
-def process_failed_syncs():
-    # Deprecated mega4dx live sync disabled - PocketStore uses pocketstore_sync.py
-    pass
 
 #A custom PDF class that extends FPDF to generate professional-looking daily attendance reports
 class AttendancePDF(FPDF):

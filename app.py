@@ -14,7 +14,7 @@ import time           # makes the program pause for a specific number of seconds
 
 from core.ai_model import reload_brain  #loads the AI model at startup
 from services.background_service import startup_catchup, check_and_send_missing_punches
-from services.report_service import check_and_send_daily_report, process_failed_syncs
+from services.report_service import check_and_send_daily_report
 
 app = Flask(__name__)           #creates a Flask application instance, which is the central object in a Flask app.
 CORS(app)                       #allowing a frontend hosted on a different origin to communicate with your backend.
@@ -28,7 +28,6 @@ def _run_scheduler():
         time.sleep(600)  # Every 10 mins
         check_and_send_daily_report()
         check_and_send_missing_punches()
-        process_failed_syncs()
 
 
 if __name__ == '__main__':      #code inside the block executes when you run this file directly

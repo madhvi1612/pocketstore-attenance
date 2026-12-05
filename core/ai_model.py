@@ -45,6 +45,7 @@ except Exception as e:
 #This dictionary stores information the application can reuse without repeatedly querying the database.
 state = {
     "known_names": [],
+    "known_emp_ids": [],
     "known_embeddings": None,
     "last_punch_timestamps": {}
 }
@@ -58,21 +59,26 @@ from core.database import registered_faces_col
 def reload_brain():
     global _brain_loaded
     names, embs = [], []
-    state["known_names"] = []
-    state["known_embeddings"] = None
     # 1. Primary: Load from SQLite registered_faces (fast, reliable, no postgres dependency)
     if os.path.exists(DB_PATH):
         conn = None
         try:
             conn = sqlite3.connect(DB_PATH, timeout=10)
             cursor = conn.cursor()
-            cursor.execute("SELECT name, avg_embedding FROM registered_faces WHERE is_active = 1")
-            for name, blob in cursor.fetchall():
+            try:
+                cursor.execute("SELECT name, avg_embedding, emp_id, ecn_code FROM registered_faces WHERE is_active = 1")
+                rows = cursor.fetchall()
+            except Exception:
+                cursor.execute("SELECT name, avg_embedding FROM registered_faces WHERE is_active = 1")
+                rows = [(r[0], r[1], None, None) for r in cursor.fetchall()]
+            for name, blob, emp_id, ecn_code in rows:
                 if blob and name:
                     names.append(name.strip())
+                    emp_ids.append(str(emp_id or ecn_code or "").strip())
                     embs.append(pickle.loads(blob))
             if names:
                 state["known_names"] = names
+                state["known_emp_ids"] = emp_ids
                 state["known_embeddings"] = np.array(embs) if embs else None
                 _brain_loaded = True
                 print(f"AI Brain Loaded from SQLite: {len(names)} faces ready.")
@@ -90,22 +96,13 @@ def reload_brain():
         if conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT name, avg_embedding FROM employees WHERE is_active = 1")
-                rows = cur.fetchall()
-                for row in rows:
-                    name = row.get("name") if isinstance(row, dict) else None
-                    blob = row.get("avg_embedding") if isinstance(row, dict) else None
+                for name, blob in cur.fetchall():
                     if blob and name:
-                        try:
-                            embedding = pickle.loads(bytes(blob))
-                            if getattr(embedding, "shape", None) == (512,) or getattr(embedding, "size", 0) == 512:
-                                names.append(name.strip())
-                                embs.append(embedding)
-                            else:
-                                print(f"[MariaDB reload_brain] Invalid embedding shape for {name}")
-                        except Exception as emb_err:
-                            print(f"[MariaDB reload_brain] Could not decode embedding for {name}: {emb_err}")
+                        names.append(name.strip())
+                        embs.append(pickle.loads(blob))
             if names:
                 state["known_names"] = names
+                state["known_emp_ids"] = emp_ids
                 state["known_embeddings"] = np.array(embs) if embs else None
                 print(f"AI Brain Updated from DB: {len(names)} faces loaded.")
     except Exception as e:
