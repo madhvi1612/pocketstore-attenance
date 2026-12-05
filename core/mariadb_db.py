@@ -610,7 +610,11 @@ class MariaDBEmployeesCollection:
             return None
         try:
             with conn.cursor() as cur:
-                if "name" in filter_spec:
+                if "emp_id" in filter_spec and filter_spec["emp_id"] is not None:
+                    cur.execute("SELECT * FROM employees WHERE emp_id = %s LIMIT 1", (int(filter_spec["emp_id"]),))
+                elif "ecn_code" in filter_spec and filter_spec["ecn_code"]:
+                    cur.execute("SELECT * FROM employees WHERE ecn_code = %s LIMIT 1", (str(filter_spec["ecn_code"]),))
+                elif "name" in filter_spec:
                     name_val = filter_spec["name"]
                     cur.execute("SELECT * FROM employees WHERE LOWER(TRIM(name)) = LOWER(TRIM(%s)) LIMIT 1", (str(name_val),))
                 elif "ecn_code" in filter_spec:

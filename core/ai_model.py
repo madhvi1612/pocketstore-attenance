@@ -1,3 +1,4 @@
+
 #This Python code is the initialization and face-recognition setup for an AI-based attendance 
 # with anti-spoofing protection( live face from presentation attacks, such as a photograph or a face displayed on a screen.).
 
@@ -55,61 +56,74 @@ _brain_loaded = False
 from core.mariadb_db import get_connection, release_connection
 from core.database import registered_faces_col
 
-#it job is to load registered face embeddings from PostgreSQL into memory.
+#it job is to load registered face embeddings from MariaDB and SQLite into memory.
 def reload_brain():
     global _brain_loaded
-    names, embs = [], []
-    # 1. Primary: Load from SQLite registered_faces (fast, reliable, no postgres dependency)
-    if os.path.exists(DB_PATH):
-        conn = None
-        try:
-            conn = sqlite3.connect(DB_PATH, timeout=10)
-            cursor = conn.cursor()
-            try:
-                cursor.execute("SELECT name, avg_embedding, emp_id, ecn_code FROM registered_faces WHERE is_active = 1")
-                rows = cursor.fetchall()
-            except Exception:
-                cursor.execute("SELECT name, avg_embedding FROM registered_faces WHERE is_active = 1")
-                rows = [(r[0], r[1], None, None) for r in cursor.fetchall()]
-            for name, blob, emp_id, ecn_code in rows:
-                if blob and name:
-                    names.append(name.strip())
-                    emp_ids.append(str(emp_id or ecn_code or "").strip())
-                    embs.append(pickle.loads(blob))
-            if names:
-                state["known_names"] = names
-                state["known_emp_ids"] = emp_ids
-                state["known_embeddings"] = np.array(embs) if embs else None
-                _brain_loaded = True
-                print(f"AI Brain Loaded from SQLite: {len(names)} faces ready.")
-                return
-        except Exception as e:
-            print(f"[SQLite reload_brain] {e}")
-        finally:
-            if conn:
-                conn.close()
+    names, emp_ids, embs = [], [], []
+    seen_keys = set()
 
-    # 2. Secondary fallback: MariaDB/PostgreSQL if configured
+    def _add_face(name_val, blob_val, emp_id_val):
+        if not blob_val or not name_val:
+            return
+        clean_name = str(name_val).strip()
+        clean_emp_id = str(emp_id_val).strip() if emp_id_val is not None else ""
+        dedup_key = f"id:{clean_emp_id}" if clean_emp_id else f"name:{clean_name.lower()}"
+        if dedup_key in seen_keys:
+            return
+        try:
+            vec = np.asarray(pickle.loads(blob_val), dtype=np.float32).reshape(-1)
+            norm = float(np.linalg.norm(vec))
+            if norm > 0:
+                vec = vec / norm
+            seen_keys.add(dedup_key)
+            names.append(clean_name)
+            emp_ids.append(clean_emp_id)
+            embs.append(vec)
+        except Exception:
+            pass
+
+    # 1. Primary: Load from MariaDB employees table (authoritative ACID store)
     conn = None
     try:
         conn = get_connection(safe=True)
         if conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT name, avg_embedding FROM employees WHERE is_active = 1")
-                for name, blob in cur.fetchall():
-                    if blob and name:
-                        names.append(name.strip())
-                        embs.append(pickle.loads(blob))
-            if names:
-                state["known_names"] = names
-                state["known_emp_ids"] = emp_ids
-                state["known_embeddings"] = np.array(embs) if embs else None
-                print(f"AI Brain Updated from DB: {len(names)} faces loaded.")
+                cur.execute("SELECT name, avg_embedding, emp_id FROM employees WHERE is_active = 1")
+                for row in cur.fetchall():
+                    if isinstance(row, dict):
+                        _add_face(row.get("name"), row.get("avg_embedding"), row.get("emp_id"))
+                    else:
+                        _add_face(row[0], row[1], row[2])
     except Exception as e:
         print(f"[MariaDB reload_brain] {e}")
     finally:
         release_connection(conn)
-        _brain_loaded = True
+
+    # 2. Secondary/Fallback: Merge any active faces from SQLite registered_faces
+    if os.path.exists(DB_PATH):
+        sq_conn = None
+        try:
+            sq_conn = sqlite3.connect(DB_PATH, timeout=15)
+            cursor = sq_conn.cursor()
+            try:
+                cursor.execute("SELECT name, avg_embedding, emp_id FROM registered_faces WHERE is_active = 1")
+                rows = cursor.fetchall()
+            except Exception:
+                cursor.execute("SELECT name, avg_embedding FROM registered_faces WHERE is_active = 1")
+                rows = [(r[0], r[1], None) for r in cursor.fetchall()]
+            for name_val, blob_val, emp_id_val in rows:
+                _add_face(name_val, blob_val, emp_id_val)
+        except Exception as e:
+            print(f"[SQLite reload_brain] {e}")
+        finally:
+            if sq_conn:
+                sq_conn.close()
+
+    state["known_names"] = names
+    state["known_emp_ids"] = emp_ids
+    state["known_embeddings"] = np.array(embs, dtype=np.float32) if embs else None
+    _brain_loaded = True
+    print(f"AI Brain Ready: {len(names)} faces loaded.")
 
 
 def ensure_brain_loaded():

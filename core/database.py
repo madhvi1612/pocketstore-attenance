@@ -24,7 +24,7 @@ from core.mariadb_db import (
 )
 
 # Threshold for face recognition match score
-RECOGNITION_THRESHOLD = 0.60
+RECOGNITION_THRESHOLD = 0.45
 
 # Initialize MariaDB Connection
 init_mariadb_pool()
