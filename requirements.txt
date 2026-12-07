@@ -6,6 +6,6 @@ onnxruntime
 opencv-python
 numpy
 requests
-pymysql
+psycopg2-binary
 cryptography
 python-dotenv

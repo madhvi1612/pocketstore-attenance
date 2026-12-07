@@ -9,6 +9,8 @@ for _env_key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "
 from flask import Flask   #Flask — creates the web application and handles HTTP requests.
 from flask_cors import CORS  #configures Cross-Origin Resource Sharing so browsers can make requests from permitted origins.
 from api.routes import bp  # imports a Flask Blueprint containing API routes, such as login, attendance, or reports.
+from api.audit_ui import audit_bp  # imports Audit Log screen and query API blueprint
+from api.devices_ui import devices_bp  # imports Device & Unique IMEI Registry screen and API blueprint
 import threading      # allows background tasks to run in separate threads
 import time           # makes the program pause for a specific number of seconds
 
@@ -20,6 +22,8 @@ app = Flask(__name__)           #creates a Flask application instance, which is 
 CORS(app)                       #allowing a frontend hosted on a different origin to communicate with your backend.
 
 app.register_blueprint(bp)      #register the blueprint with the Flask application instance.
+app.register_blueprint(audit_bp)
+app.register_blueprint(devices_bp)
 
 
 def _run_scheduler():

@@ -23,7 +23,6 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 
 # Defining file and output paths
-DB_PATH = os.path.join(DATA_DIR, "mobile_faces.db")
 LOG_FILE = os.path.join(DATA_DIR, "mobile_attendance.csv")
 AUTO_REPORT_DIR = os.path.join(BASE_DIR, "auto_reports")
 ATTENDANCE_IMG_ROOT = os.path.join(BASE_DIR, "attendance")

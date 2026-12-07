@@ -3,14 +3,13 @@
 # with anti-spoofing protection( live face from presentation attacks, such as a photograph or a face displayed on a screen.).
 
 import os
-import sqlite3
 import pickle
 import threading
 import numpy as np
 import cv2
 from insightface.app import FaceAnalysis    #Detects faces and extracts facial features using InsightFace.
 import onnxruntime                          #Runs AI models saved in ONNX format.
-from core.config import BASE_DIR, DB_PATH, MODELS_DIR    #imports configuration, including database paths and model directories.
+from core.config import BASE_DIR, MODELS_DIR    #imports configuration and model directories.
 
 # Limit OpenCV internal worker threads (important on CloudLinux NPROC-limited hosts)
 try:
@@ -53,10 +52,10 @@ state = {
 _brain_lock = threading.Lock()
 _brain_loaded = False
 
-from core.mariadb_db import get_connection, release_connection
+from core.postgres_db import get_connection, release_connection
 from core.database import registered_faces_col
 
-#it job is to load registered face embeddings from MariaDB and SQLite into memory.
+# Load registered face embeddings from PostgreSQL into memory.
 def reload_brain():
     global _brain_loaded
     names, emp_ids, embs = [], [], []
@@ -71,7 +70,8 @@ def reload_brain():
         if dedup_key in seen_keys:
             return
         try:
-            vec = np.asarray(pickle.loads(blob_val), dtype=np.float32).reshape(-1)
+            raw_bytes = bytes(blob_val) if not isinstance(blob_val, bytes) else blob_val
+            vec = np.asarray(pickle.loads(raw_bytes), dtype=np.float32).reshape(-1)
             norm = float(np.linalg.norm(vec))
             if norm > 0:
                 vec = vec / norm
@@ -82,7 +82,7 @@ def reload_brain():
         except Exception:
             pass
 
-    # 1. Primary: Load from MariaDB employees table (authoritative ACID store)
+    # Load from PostgreSQL employees table
     conn = None
     try:
         conn = get_connection(safe=True)
@@ -95,35 +95,15 @@ def reload_brain():
                     else:
                         _add_face(row[0], row[1], row[2])
     except Exception as e:
-        print(f"[MariaDB reload_brain] {e}")
+        print(f"[PostgreSQL reload_brain] {e}")
     finally:
         release_connection(conn)
-
-    # 2. Secondary/Fallback: Merge any active faces from SQLite registered_faces
-    if os.path.exists(DB_PATH):
-        sq_conn = None
-        try:
-            sq_conn = sqlite3.connect(DB_PATH, timeout=15)
-            cursor = sq_conn.cursor()
-            try:
-                cursor.execute("SELECT name, avg_embedding, emp_id FROM registered_faces WHERE is_active = 1")
-                rows = cursor.fetchall()
-            except Exception:
-                cursor.execute("SELECT name, avg_embedding FROM registered_faces WHERE is_active = 1")
-                rows = [(r[0], r[1], None) for r in cursor.fetchall()]
-            for name_val, blob_val, emp_id_val in rows:
-                _add_face(name_val, blob_val, emp_id_val)
-        except Exception as e:
-            print(f"[SQLite reload_brain] {e}")
-        finally:
-            if sq_conn:
-                sq_conn.close()
 
     state["known_names"] = names
     state["known_emp_ids"] = emp_ids
     state["known_embeddings"] = np.array(embs, dtype=np.float32) if embs else None
     _brain_loaded = True
-    print(f"AI Brain Ready: {len(names)} faces loaded.")
+    print(f"AI Brain Ready (PostgreSQL): {len(names)} faces loaded.")
 
 
 def ensure_brain_loaded():

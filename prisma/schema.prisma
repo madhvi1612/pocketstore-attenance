@@ -1,0 +1,117 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model attendance {
+  date       String @id @db.VarChar(50)
+  attendance Json   @default("{}")
+}
+
+model employees {
+  id                Int       @id @default(autoincrement())
+  name              String    @db.VarChar(255)
+  avg_embedding     Bytes?
+  registration_date String?   @db.VarChar(50)
+  group_name        String?   @default("Default") @db.VarChar(100)
+  school_college    String?   @default("") @db.VarChar(255)
+  ecn_code          String?   @default("") @db.VarChar(50)
+  is_active         Int?      @default(1)
+  leave_date        String?   @db.VarChar(50)
+  emp_id            Int?
+  device_id         String?   @default("DEVICE-01") @db.VarChar(100)
+  branch            String?   @default("") @db.VarChar(255)
+  updated_at        DateTime? @default(now()) @db.Timestamp(6)
+
+  @@index([is_active], map: "idx_emp_active")
+  @@index([ecn_code], map: "idx_emp_ecn")
+  @@index([group_name], map: "idx_emp_group")
+  @@index([school_college], map: "idx_emp_school")
+  @@index([name], map: "idx_emp_name")
+  @@index([emp_id], map: "idx_emp_pocket_id")
+}
+
+model groups {
+  id             Int     @id @default(autoincrement())
+  group_name     String  @db.VarChar(100)
+  shift_in       String? @default("09:00") @db.VarChar(20)
+  shift_out      String? @default("18:00") @db.VarChar(20)
+  lunch_in       String? @default("13:00") @db.VarChar(20)
+  lunch_out      String? @default("14:00") @db.VarChar(20)
+  expected_hours String? @default("8") @db.VarChar(20)
+  ecn_code       String? @default("") @db.VarChar(50)
+  school_college String? @default("") @db.VarChar(255)
+
+  @@unique([group_name, school_college])
+}
+
+model holidays {
+  date String  @id @db.VarChar(50)
+  name String? @default("") @db.VarChar(255)
+}
+
+model recipients {
+  id    Int     @id @default(autoincrement())
+  email String  @unique @db.VarChar(255)
+  name  String? @default("") @db.VarChar(255)
+}
+
+model users {
+  id                 Int       @id @default(autoincrement())
+  username           String    @unique @db.VarChar(100)
+  password_hash      String    @default("") @db.VarChar(255)
+  name               String?   @default("") @db.VarChar(255)
+  role               String?   @default("admin") @db.VarChar(50)
+  school_college     String?   @default("") @db.VarChar(255)
+  email              String?   @default("") @db.VarChar(255)
+  status             String?   @default("active") @db.VarChar(20)
+  api_key            String?   @default("") @db.VarChar(255)
+  api_key_created_at DateTime? @default(now()) @db.Timestamp(6)
+  allowed_apis       String?
+  created_at         DateTime? @default(now()) @db.Timestamp(6)
+
+  @@index([api_key], map: "idx_users_api_key")
+}
+
+model devices {
+  device_id   String    @id @db.VarChar(100)
+  imei        String?   @unique @db.VarChar(50)
+  device_name String?   @default("") @db.VarChar(255)
+  branch      String    @db.VarChar(255)
+  is_active   Int?      @default(1)
+  updated_by  String?   @default("") @db.VarChar(255)
+  updated_at  DateTime? @default(now()) @db.Timestamp(6)
+  created_at  DateTime? @default(now()) @db.Timestamp(6)
+}
+
+model audit_logs {
+  id             Int       @id @default(autoincrement())
+  event_type     String    @db.VarChar(100)
+  category       String?   @default("SYSTEM") @db.VarChar(60)
+  action         String    @db.VarChar(255)
+  status         String?   @default("SUCCESS") @db.VarChar(40)
+  actor_username String?   @default("") @db.VarChar(255)
+  actor_role     String?   @default("") @db.VarChar(80)
+  emp_id         String?   @default("") @db.VarChar(100)
+  emp_name       String?   @default("") @db.VarChar(255)
+  branch         String?   @default("") @db.VarChar(255)
+  device_id      String?   @default("") @db.VarChar(100)
+  ip_address     String?   @default("") @db.VarChar(100)
+  endpoint       String?   @default("") @db.VarChar(255)
+  http_method    String?   @default("") @db.VarChar(16)
+  message        String?   @default("")
+  details        Json?
+  created_at     DateTime? @default(now()) @db.Timestamp(6)
+
+  @@index([created_at(sort: Desc)], map: "idx_audit_logs_created_at")
+  @@index([category], map: "idx_audit_logs_category")
+  @@index([status], map: "idx_audit_logs_status")
+  @@index([emp_id], map: "idx_audit_logs_emp_id")
+  @@index([branch], map: "idx_audit_logs_branch")
+  @@index([device_id], map: "idx_audit_logs_device_id")
+  @@index([event_type], map: "idx_audit_logs_event_type")
+}

@@ -378,9 +378,8 @@ def get_cached_pocketstore_staff(device_id=None, force=False):
 def resolve_emp_info(name, device_id=None, emp_id=None):
     """
     Resolves employee info (emp_id, device_id, branch) using:
-    1. MariaDB employees table (by emp_id strictly when emp_id is provided)
-    2. Local SQLite registered_faces (by emp_id strictly when emp_id is provided)
-    3. PocketStore staff API (only by emp_id when emp_id is provided; name fallback only for legacy callers without emp_id).
+    1. PostgreSQL employees table (by emp_id strictly when emp_id is provided)
+    2. PocketStore staff API (name fallback only for legacy callers without emp_id).
     Never guesses identity using name matching when emp_id is given.
     """
     has_emp_id = emp_id is not None and str(emp_id).strip() != ""
@@ -392,7 +391,7 @@ def resolve_emp_info(name, device_id=None, emp_id=None):
     clean_lower = clean_name.lower()
     dev = (device_id or DEFAULT_DEVICE_ID).strip()
 
-    # 0. Check MariaDB employees table first
+    # 1. Check PostgreSQL employees table
     try:
         from core.database import registered_faces_col
         if registered_faces_col is not None:
@@ -409,39 +408,10 @@ def resolve_emp_info(name, device_id=None, emp_id=None):
                     "device_id": dev or doc.get("device_id") or "",
                     "branch": doc.get("branch") or doc.get("school_college") or ""
                 }
-    except Exception as mdb_err:
-        print(f"[{datetime.now()}] [PocketStore] MariaDB lookup error: {mdb_err}")
+    except Exception as pg_err:
+        print(f"[{datetime.now()}] [PocketStore] PostgreSQL lookup error: {pg_err}")
 
-    # 1. Check Local SQLite Database (mobile_faces.db)
-    from core.config import DB_PATH
-    if os.path.exists(DB_PATH):
-        try:
-            import sqlite3
-            conn = sqlite3.connect(DB_PATH, timeout=15)
-            conn.row_factory = sqlite3.Row
-            cur = conn.cursor()
-            if has_emp_id:
-                if emp_id_str.isdigit():
-                    cur.execute("SELECT * FROM registered_faces WHERE emp_id = ?", (int(emp_id_str),))
-                else:
-                    cur.execute("SELECT * FROM registered_faces WHERE CAST(emp_id AS TEXT) = ?", (emp_id_str,))
-            else:
-                cur.execute("SELECT * FROM registered_faces WHERE LOWER(TRIM(name)) = LOWER(?)", (clean_name,))
-            row = cur.fetchone()
-            conn.close()
-            if row:
-                row_dict = dict(row)
-                found_id = row_dict.get("emp_id")
-                if found_id is not None and str(found_id).strip() != "":
-                    return {
-                        "emp_id": int(found_id) if str(found_id).isdigit() else str(found_id),
-                        "device_id": dev or row_dict.get("device_id") or "",
-                        "branch": row_dict.get("branch") or row_dict.get("school_college") or ""
-                    }
-        except Exception as sq_err:
-            print(f"[{datetime.now()}] [PocketStore] SQLite lookup error: {sq_err}")
-
-    # If emp_id was explicitly provided but not found in local DB, never guess by name
+    # If emp_id was explicitly provided but not found in PostgreSQL, never guess by name
     if has_emp_id:
         return None
 
@@ -455,16 +425,6 @@ def resolve_emp_info(name, device_id=None, emp_id=None):
                 if s_name == clean_lower or clean_lower in s_name or s_name in clean_lower:
                     emp_id = int(s["emp_id"])
                     s_branch = s.get("branch") or branch or ""
-
-                    # Cache back to SQLite for instant local lookups
-                    if os.path.exists(DB_PATH):
-                        try:
-                            import sqlite3
-                            conn = sqlite3.connect(DB_PATH)
-                            conn.execute("UPDATE registered_faces SET emp_id = ?, device_id = ?, branch = ? WHERE LOWER(TRIM(name)) = LOWER(?)", (emp_id, dev, s_branch, clean_name))
-                            conn.commit()
-                            conn.close()
-                        except: pass
 
                     print(f"[{datetime.now()}] [PocketStore] Matched '{clean_name}' with get_staff.php -> emp_id={emp_id}, branch={s_branch}")
                     return {
@@ -545,12 +505,63 @@ def send_pocketstore_device_punch(staff_id, branch, device_id, work_date,
             rjson = resp.text
         if resp.status_code in (200, 201):
             print(f"[{datetime.now()}] [PocketStore] Punch success (HTTP {resp.status_code}): {rjson}", flush=True)
+            try:
+                from core.database import log_audit_event
+                log_audit_event(
+                    event_type="POCKETSTORE_SYNC",
+                    action=f"Synced punch for staff {staff_id_val}",
+                    status="SUCCESS",
+                    category="SYNC",
+                    emp_id=str(staff_id_val),
+                    branch=branch_str,
+                    device_id=device_id_str,
+                    endpoint=punch_url,
+                    http_method="POST",
+                    message=f"PocketStore sync HTTP {resp.status_code}",
+                    details={"work_date": str(work_date), "in_time": in_time, "out_time": out_time, "lunch_in": lunch_in, "lunch_out": lunch_out}
+                )
+            except Exception:
+                pass
             return True
         else:
             print(f"[{datetime.now()}] [PocketStore] Punch failed (HTTP {resp.status_code}): {rjson}", flush=True)
+            try:
+                from core.database import log_audit_event
+                log_audit_event(
+                    event_type="POCKETSTORE_SYNC",
+                    action=f"Failed punch sync for staff {staff_id_val}",
+                    status="FAILED",
+                    category="SYNC",
+                    emp_id=str(staff_id_val),
+                    branch=branch_str,
+                    device_id=device_id_str,
+                    endpoint=punch_url,
+                    http_method="POST",
+                    message=f"PocketStore HTTP {resp.status_code}",
+                    details={"work_date": str(work_date), "response": rjson}
+                )
+            except Exception:
+                pass
             return False
     except Exception as e:
         print(f"[{datetime.now()}] [PocketStore] Punch connection error: {e}", flush=True)
+        try:
+            from core.database import log_audit_event
+            log_audit_event(
+                event_type="POCKETSTORE_SYNC",
+                action=f"PocketStore sync error for staff {staff_id_val}",
+                status="FAILED",
+                category="SYNC",
+                emp_id=str(staff_id_val),
+                branch=branch_str,
+                device_id=device_id_str,
+                endpoint=punch_url,
+                http_method="POST",
+                message=str(e),
+                details={"work_date": str(work_date)}
+            )
+        except Exception:
+            pass
         return False
 
 

@@ -1,6 +1,5 @@
 import os
 import json
-import sqlite3
 import smtplib
 from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
@@ -8,7 +7,7 @@ from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
 from email import encoders
 from fpdf import FPDF
-from core.config import BASE_DIR, DB_PATH, AUTO_REPORT_DIR, DATA_DIR
+from core.config import BASE_DIR, AUTO_REPORT_DIR, DATA_DIR
 from core.database import attendance_col, recipients_col, registered_faces_col, holidays_col
 from core.time_utils import calculate_work_duration, format_sec
 
@@ -25,17 +24,6 @@ def _get_employees_meta():
             }
         except Exception:
             pass
-    if os.path.exists(DB_PATH):
-        conn = None
-        try:
-            conn = sqlite3.connect(DB_PATH, timeout=10)
-            emps = {r[0].strip(): (r[1], r[2] if len(r)>2 else 1, r[3] if len(r)>3 else None) for r in conn.execute("SELECT name, registration_date, is_active, leave_date FROM registered_faces")}
-            return emps
-        except Exception:
-            pass
-        finally:
-            if conn:
-                conn.close()
     return {}
 
 
