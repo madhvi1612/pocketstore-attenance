@@ -123,7 +123,7 @@ def create_tables_if_not_exist(conn=None):
             cur.execute("""
             CREATE TABLE IF NOT EXISTS employees (
                 id INT AUTO_INCREMENT PRIMARY KEY,
-                name VARCHAR(255) NOT NULL UNIQUE,
+                name VARCHAR(255) NOT NULL,
                 avg_embedding LONGBLOB,
                 registration_date VARCHAR(50),
                 group_name VARCHAR(100) DEFAULT 'Default',
@@ -134,6 +134,7 @@ def create_tables_if_not_exist(conn=None):
                 emp_id INT,
                 device_id VARCHAR(100) DEFAULT 'DEVICE-01',
                 branch VARCHAR(255) DEFAULT '',
+                INDEX idx_emp_name (name),
                 INDEX idx_emp_group (group_name),
                 INDEX idx_emp_school (school_college),
                 INDEX idx_emp_active (is_active),
@@ -199,6 +200,17 @@ def create_tables_if_not_exist(conn=None):
             CREATE TABLE IF NOT EXISTS holidays (
                 date VARCHAR(50) PRIMARY KEY,
                 name VARCHAR(255) DEFAULT ''
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+
+            # 7. Trusted Scanner Device-to-Branch Registry
+            cur.execute("""
+            CREATE TABLE IF NOT EXISTS devices (
+                device_id VARCHAR(100) PRIMARY KEY,
+                branch VARCHAR(255) NOT NULL,
+                is_active INT DEFAULT 1,
+                updated_by VARCHAR(255) DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
 
@@ -636,6 +648,29 @@ class MariaDBEmployeesCollection:
         finally:
             release_connection(conn)
 
+    def find_all_by_emp_id(self, emp_id):
+        """Return up to 2 employee records matching exact emp_id for strict uniqueness verification."""
+        if emp_id is None or str(emp_id).strip() == "":
+            return []
+        emp_str = str(emp_id).strip()
+        if not emp_str.isdigit():
+            return []
+        conn = get_connection(safe=True)
+        if not conn:
+            return []
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM employees WHERE emp_id = %s LIMIT 2", (int(emp_str),))
+                rows = cur.fetchall() or []
+                res = []
+                for row in rows:
+                    d = dict(row)
+                    d["_id"] = d.get("id")
+                    res.append(d)
+                return res
+        finally:
+            release_connection(conn)
+
     def find(self, filter_spec=None, projection=None):
         conn = get_connection(safe=True)
         if not conn:
@@ -759,9 +794,13 @@ class MariaDBEmployeesCollection:
                 else:
                     return
 
-                sql = f"UPDATE employees SET {', '.join(set_clauses)} WHERE {where_clause}"
-                cur.execute(sql, params)
-                if cur.rowcount == 0 and upsert:
+                where_param = params[-1]
+                cur.execute(f"SELECT id FROM employees WHERE {where_clause} LIMIT 1", (where_param,))
+                exists_row = cur.fetchone()
+                if exists_row:
+                    sql = f"UPDATE employees SET {', '.join(set_clauses)} WHERE {where_clause}"
+                    cur.execute(sql, params)
+                elif upsert:
                     name_val = filter_spec.get("name") or data.get("name")
                     raw_emb = data.get("avg_embedding")
                     b_emb = bytes(raw_emb) if (hasattr(raw_emb, '__bytes__') or type(raw_emb).__name__ == 'Binary') else raw_emb
@@ -1098,3 +1137,53 @@ class MariaDBHolidaysCollection:
             release_connection(conn)
 
 PGHolidaysCollection = MariaDBHolidaysCollection
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. TRUSTED DEVICE-TO-BRANCH REGISTRY
+# ─────────────────────────────────────────────────────────────────────────────
+
+def get_device_branch(device_id):
+    """Return the trusted registered branch for an active scanner device_id, or None."""
+    dev = str(device_id or "").strip()
+    if not dev:
+        return None
+    conn = get_connection(safe=True)
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT branch FROM devices WHERE LOWER(TRIM(device_id)) = LOWER(TRIM(%s)) AND is_active = 1 LIMIT 1",
+                (dev,)
+            )
+            row = cur.fetchone()
+            if row and row.get("branch"):
+                return str(row["branch"]).strip()
+            return None
+    except Exception:
+        return None
+    finally:
+        release_connection(conn)
+
+
+def set_device_branch(device_id, branch, updated_by=""):
+    """Register or update a trusted scanner device_id -> branch mapping."""
+    dev = str(device_id or "").strip()
+    br = str(branch or "").strip()
+    if not dev or not br:
+        return False
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO devices (device_id, branch, is_active, updated_by)
+                VALUES (%s, %s, 1, %s)
+                ON DUPLICATE KEY UPDATE
+                    branch = VALUES(branch),
+                    is_active = 1,
+                    updated_by = VALUES(updated_by)
+            """, (dev, br, str(updated_by or "")))
+        return True
+    finally:
+        release_connection(conn)

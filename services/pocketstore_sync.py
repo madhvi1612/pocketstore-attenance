@@ -265,8 +265,9 @@ def fetch_pocketstore_staff(device_id=None, branch=None):
     }
 
     try:
-        print(f"[{datetime.now()}] [PocketStore] Fetching staff from {target_url} with params={params}")
+        print(f"[{datetime.now()}] [PocketStore] API CALL -> GET {target_url} | params={params}", flush=True)
         resp = _get_http_session().get(target_url, headers=headers, params=params, timeout=15)
+        print(f"[{datetime.now()}] [PocketStore] API RESPONSE <- GET {target_url} | HTTP {resp.status_code} | body={resp.text[:500]}", flush=True)
         if resp.status_code == 200:
             data = resp.json()
             raw_staff = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
@@ -374,29 +375,58 @@ def get_cached_pocketstore_staff(device_id=None, force=False):
         return res["staff"], res.get("branch", "")
     return _STAFF_CACHE.get("staff", []), _STAFF_CACHE.get("branch", "")
 
-def resolve_emp_info(name, device_id=None):
+def resolve_emp_info(name, device_id=None, emp_id=None):
     """
     Resolves employee info (emp_id, device_id, branch) using:
-    1. Local SQLite registered_faces
-    2. PocketStore staff API directly.
-    Does NOT use PostgreSQL.
+    1. MariaDB employees table (by emp_id strictly when emp_id is provided)
+    2. Local SQLite registered_faces (by emp_id strictly when emp_id is provided)
+    3. PocketStore staff API (only by emp_id when emp_id is provided; name fallback only for legacy callers without emp_id).
+    Never guesses identity using name matching when emp_id is given.
     """
-    if not name:
+    has_emp_id = emp_id is not None and str(emp_id).strip() != ""
+    emp_id_str = str(emp_id).strip() if has_emp_id else ""
+    if not has_emp_id and not name:
         return None
 
-    clean_name = name.strip()
+    clean_name = (name or "").strip()
     clean_lower = clean_name.lower()
     dev = (device_id or DEFAULT_DEVICE_ID).strip()
+
+    # 0. Check MariaDB employees table first
+    try:
+        from core.database import registered_faces_col
+        if registered_faces_col is not None:
+            doc = None
+            if has_emp_id:
+                if emp_id_str.isdigit():
+                    doc = registered_faces_col.find_one({"emp_id": int(emp_id_str)})
+            elif clean_name:
+                doc = registered_faces_col.find_one({"name": clean_name})
+            if doc and doc.get("emp_id") is not None:
+                found_id = doc["emp_id"]
+                return {
+                    "emp_id": int(found_id) if str(found_id).isdigit() else str(found_id),
+                    "device_id": dev or doc.get("device_id") or "",
+                    "branch": doc.get("branch") or doc.get("school_college") or ""
+                }
+    except Exception as mdb_err:
+        print(f"[{datetime.now()}] [PocketStore] MariaDB lookup error: {mdb_err}")
 
     # 1. Check Local SQLite Database (mobile_faces.db)
     from core.config import DB_PATH
     if os.path.exists(DB_PATH):
         try:
             import sqlite3
-            conn = sqlite3.connect(DB_PATH)
+            conn = sqlite3.connect(DB_PATH, timeout=15)
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
-            cur.execute("SELECT * FROM registered_faces WHERE LOWER(TRIM(name)) = LOWER(?)", (clean_name,))
+            if has_emp_id:
+                if emp_id_str.isdigit():
+                    cur.execute("SELECT * FROM registered_faces WHERE emp_id = ?", (int(emp_id_str),))
+                else:
+                    cur.execute("SELECT * FROM registered_faces WHERE CAST(emp_id AS TEXT) = ?", (emp_id_str,))
+            else:
+                cur.execute("SELECT * FROM registered_faces WHERE LOWER(TRIM(name)) = LOWER(?)", (clean_name,))
             row = cur.fetchone()
             conn.close()
             if row:
@@ -404,12 +434,16 @@ def resolve_emp_info(name, device_id=None):
                 found_id = row_dict.get("emp_id")
                 if found_id is not None and str(found_id).strip() != "":
                     return {
-                        "emp_id": int(found_id),
-                        "device_id": row_dict.get("device_id") or dev,
+                        "emp_id": int(found_id) if str(found_id).isdigit() else str(found_id),
+                        "device_id": dev or row_dict.get("device_id") or "",
                         "branch": row_dict.get("branch") or row_dict.get("school_college") or ""
                     }
         except Exception as sq_err:
             print(f"[{datetime.now()}] [PocketStore] SQLite lookup error: {sq_err}")
+
+    # If emp_id was explicitly provided but not found in local DB, never guess by name
+    if has_emp_id:
+        return None
 
     # 2. Check PocketStore Staff List directly from get_staff.php API
     try:
@@ -480,9 +514,10 @@ def send_pocketstore_device_punch(staff_id, branch, device_id, work_date,
     else:
         device_id_str = (device_id or configured_device_id or DEFAULT_DEVICE_ID).strip()
 
+    staff_id_val = int(staff_id) if str(staff_id).strip().isdigit() else str(staff_id).strip()
     payload = {
         "branch":    branch_str,
-        "staff_id":  int(staff_id),
+        "staff_id":  staff_id_val,
         "work_date": str(work_date),
         "source":    "biometric_scanner"
     }
@@ -501,86 +536,99 @@ def send_pocketstore_device_punch(staff_id, branch, device_id, work_date,
     }
 
     try:
-        print(f"[{datetime.now()}] [PocketStore] Punching -> {punch_url} | "
-              f"device={device_id_str or 'omitted'}, branch={branch_str}, staff_id={staff_id}, "
-              f"date={work_date}, IN={in_time}, OUT={out_time}, "
-              f"LUNCH_IN={lunch_in}, LUNCH_OUT={lunch_out}")
+        print(f"[{datetime.now()}] [PocketStore] API CALL -> POST {punch_url} | payload={json.dumps(payload)}", flush=True)
         resp = _get_http_session().post(punch_url, json=payload, headers=headers, timeout=15)
+        print(f"[{datetime.now()}] [PocketStore] API RESPONSE <- POST {punch_url} | HTTP {resp.status_code} | body={resp.text}", flush=True)
         try:
             rjson = resp.json()
         except Exception:
             rjson = resp.text
-        if resp.status_code == 200:
-            print(f"[{datetime.now()}] [PocketStore] Punch success: {rjson}")
+        if resp.status_code in (200, 201):
+            print(f"[{datetime.now()}] [PocketStore] Punch success (HTTP {resp.status_code}): {rjson}", flush=True)
             return True
         else:
-            print(f"[{datetime.now()}] [PocketStore] Punch failed (HTTP {resp.status_code}): {rjson}")
+            print(f"[{datetime.now()}] [PocketStore] Punch failed (HTTP {resp.status_code}): {rjson}", flush=True)
             return False
     except Exception as e:
-        print(f"[{datetime.now()}] [PocketStore] Punch connection error: {e}")
+        print(f"[{datetime.now()}] [PocketStore] Punch connection error: {e}", flush=True)
         return False
 
 
-def sync_punch_event(name, punch_mode, punch_time, date_str=None):
+def sync_punch_event(name, punch_mode, punch_time, date_str=None, emp_id=None, device_id=None):
     """
     Called on every face-scan punch (IN / OUT / LUNCH_IN / LUNCH_OUT).
-    Looks up the employee's full day record from local DB and pushes it
-    to PocketStore via /api/biometrics/device/punch.
-    No fallback to old /api/attendance.
+    Requires a valid unique emp_id, looks up the employee's full day record
+    by emp_id from local DB, and pushes it to PocketStore via /api/biometrics/device/punch.
     """
-    if not date_str:
-        date_str = datetime.now().strftime("%Y-%m-%d")
-
-    info = resolve_emp_info(name)
-    if not info or info.get("emp_id") is None:
-        print(f"[{datetime.now()}] [PocketStore] Cannot sync: no emp_id for '{name}'.")
-        return False
-
-    emp_id    = info["emp_id"]
-    device_id = info.get("device_id") or os.getenv("POCKETSTORE_DEVICE_ID", DEFAULT_DEVICE_ID)
-    branch    = info.get("branch") or ""
-
-    # Read today's full record from local DB to send complete punch data
-    in_time = out_time = lunch_in = lunch_out = None
     try:
-        from core.database import attendance_col
-        day_doc = attendance_col.find_one({"date": date_str})
-        if day_doc:
-            rec = day_doc.get("attendance", {}).get(name, {})
-            in_time    = rec.get("IN")    or None
-            out_time   = rec.get("OUT")   or None
-            lunch_in   = rec.get("LUNCH_IN")  or None
-            lunch_out  = rec.get("LUNCH_OUT") or None
+        if not date_str:
+            date_str = datetime.now().strftime("%Y-%m-%d")
 
-            # Also check raw history when computed fields aren't populated yet
-            if not (in_time or out_time or lunch_in or lunch_out):
-                for h in rec.get("history", []):
-                    m = h.get("mode", "")
-                    t = h.get("time")
-                    if m == "IN"       and not in_time:    in_time    = t
-                    elif m == "OUT"    and not out_time:   out_time   = t
-                    elif m == "LUNCH_IN"  and not lunch_in:   lunch_in   = t
-                    elif m == "LUNCH_OUT" and not lunch_out:  lunch_out  = t
-    except Exception as db_err:
-        print(f"[{datetime.now()}] [PocketStore] DB read error: {db_err}")
+        if emp_id is None or str(emp_id).strip() == "":
+            print(f"[{datetime.now()}] [PocketStore] Rejected sync: missing unique emp_id for '{name}'.", flush=True)
+            return False
 
-    # Override / fill the field matching the current punch event
-    mode_upper = str(punch_mode).upper().strip()
-    if   mode_upper == "IN":        in_time   = punch_time
-    elif mode_upper == "OUT":       out_time  = punch_time
-    elif mode_upper == "LUNCH_IN":  lunch_in  = punch_time
-    elif mode_upper == "LUNCH_OUT": lunch_out = punch_time
+        print(f"[{datetime.now()}] [PocketStore] sync_punch_event started: name='{name}', emp_id={emp_id}, mode={punch_mode}, time={punch_time}, date={date_str}", flush=True)
+        info = resolve_emp_info(name, device_id=device_id, emp_id=emp_id)
+        if not info or info.get("emp_id") is None:
+            print(f"[{datetime.now()}] [PocketStore] Cannot sync: no valid employee record for emp_id={emp_id}.", flush=True)
+            return False
 
-    return send_pocketstore_device_punch(
-        staff_id   = emp_id,
-        branch     = branch,
-        device_id  = device_id,
-        work_date  = date_str,
-        in_time    = in_time,
-        out_time   = out_time,
-        lunch_in   = lunch_in,
-        lunch_out  = lunch_out
-    )
+        resolved_emp_id = info["emp_id"]
+        resolved_device_id = device_id or info.get("device_id") or os.getenv("POCKETSTORE_DEVICE_ID", DEFAULT_DEVICE_ID)
+        branch = info.get("branch") or ""
+
+        def _clean_t(v):
+            s = str(v or "").strip()
+            return s if s and s not in ("-", "--:--", "--:--:--", "None", "null") else None
+
+        # Read today's full record from local DB strictly by emp_id
+        in_time = out_time = lunch_in = lunch_out = None
+        try:
+            from core.database import attendance_col
+            day_doc = attendance_col.find_one({"date": date_str})
+            if day_doc:
+                att_map = day_doc.get("attendance", {}) or {}
+                rec = att_map.get(str(resolved_emp_id), {}) or {}
+                in_time    = _clean_t(rec.get("IN"))
+                out_time   = _clean_t(rec.get("OUT"))
+                lunch_in   = _clean_t(rec.get("LUNCH_IN"))
+                lunch_out  = _clean_t(rec.get("LUNCH_OUT"))
+
+                # Also check raw history when computed fields aren't populated yet
+                if not (in_time or out_time or lunch_in or lunch_out):
+                    for h in rec.get("history", []):
+                        m = h.get("mode", "")
+                        t = h.get("time")
+                        if m == "IN"       and not in_time:    in_time    = t
+                        elif m == "OUT"    and not out_time:   out_time   = t
+                        elif m == "LUNCH_IN"  and not lunch_in:   lunch_in   = t
+                        elif m == "LUNCH_OUT" and not lunch_out:  lunch_out  = t
+        except Exception as db_err:
+            print(f"[{datetime.now()}] [PocketStore] DB read error: {db_err}", flush=True)
+
+        # Override / fill the field matching the current punch event
+        mode_upper = str(punch_mode).upper().strip()
+        if   mode_upper == "IN":        in_time   = punch_time
+        elif mode_upper == "OUT":       out_time  = punch_time
+        elif mode_upper == "LUNCH_IN":  lunch_in  = punch_time
+        elif mode_upper == "LUNCH_OUT": lunch_out = punch_time
+
+        return send_pocketstore_device_punch(
+            staff_id   = resolved_emp_id,
+            branch     = branch,
+            device_id  = resolved_device_id,
+            work_date  = date_str,
+            in_time    = in_time,
+            out_time   = out_time,
+            lunch_in   = lunch_in,
+            lunch_out  = lunch_out
+        )
+    except Exception as sync_err:
+        import traceback
+        print(f"[{datetime.now()}] [PocketStore] sync_punch_event error: {sync_err}", flush=True)
+        traceback.print_exc()
+        return False
 
 
 def sync_pocketstore_day(date_str=None):

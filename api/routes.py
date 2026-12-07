@@ -50,6 +50,7 @@ from email import encoders                     #encodes email content for transm
 
 from core.config import BASE_DIR, DB_PATH, LOG_FILE, AUTO_REPORT_DIR, ATTENDANCE_IMG_ROOT, STATIC_DIR, DATA_DIR  #processes arrays and compares facial embeddings
 from core.database import attendance_col, recipients_col, holidays_col, groups_col, registered_faces_col, users_col, db, RECOGNITION_THRESHOLD, is_mariadb_ready
+from core.mariadb_db import get_device_branch, set_device_branch
 import core.ai_model as ai                      #imports ai_model.py for face-recognition and embedding generation.    
 from core.time_utils import to_sec, format_sec, calculate_work_duration, get_enhanced_record       # time-related calculation utilities.
 from services.report_service import check_and_send_daily_report   #daily-attendance report generation and email
@@ -1095,6 +1096,32 @@ function handleStaffSearchKey(e) {
     }
 }
 
+async function registerKioskDeviceBranch(devId) {
+    const session = getKioskAdminSession();
+    if (!session || !devId) return;
+    const headers = {'Content-Type': 'application/json'};
+    if (session.api_key) headers['X-API-Key'] = session.api_key;
+    if (session.username) headers['X-Admin-User'] = session.username;
+    try {
+        await fetch('/api/devices/register', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+                device_id: devId,
+                branch: session.branch || currentAdminSchool || ''
+            })
+        });
+    } catch(e) {}
+}
+
+(function initKioskDeviceId() {
+    try {
+        const savedDev = localStorage.getItem('vibeid_kiosk_device_id');
+        const devEl = document.getElementById('kioskDeviceId');
+        if (savedDev && devEl) devEl.value = savedDev;
+    } catch(e) {}
+})();
+
 async function loadPocketStoreStaff() {
     const session = getKioskAdminSession();
     // branchParam: use session.branch ("Branch 2") or fallback to currentAdminSchool
@@ -1103,6 +1130,8 @@ async function loadPocketStoreStaff() {
     currentStaffBranch = branchParam || '';
     const devInput = document.getElementById('kioskDeviceId');
     const dev = (devInput ? devInput.value : 'DEVICE-01').trim() || 'DEVICE-01';
+    try { localStorage.setItem('vibeid_kiosk_device_id', dev); } catch(e) {}
+    registerKioskDeviceBranch(dev);
     const listEl = document.getElementById('staffDropdownList');
     const branchLabel = document.getElementById('kioskBranchLabel');
     if(listEl) listEl.innerHTML = '<div class="staff-dd-empty">Loading staff...</div>';
@@ -1269,9 +1298,12 @@ async function action(type) {
     }
     try {
         const selectedGroup = document.getElementById('empGroup') ? document.getElementById('empGroup').value : 'Default';
-        let pEmpId = selectedPocketStaff ? selectedPocketStaff.emp_id : null;
-        let pDev = selectedPocketStaff ? selectedPocketStaff.device_id : (document.getElementById('kioskDeviceId') ? document.getElementById('kioskDeviceId').value.trim() : 'DEVICE-01');
-        let pBranch = selectedPocketStaff ? selectedPocketStaff.branch : '';
+        let storedDev = '';
+        try { storedDev = (localStorage.getItem('vibeid_kiosk_device_id') || '').trim(); } catch(e) {}
+        const inputDev = document.getElementById('kioskDeviceId') ? document.getElementById('kioskDeviceId').value.trim() : '';
+        let pEmpId = (type === 'register' && selectedPocketStaff) ? selectedPocketStaff.emp_id : null;
+        let pDev = (type === 'register' && selectedPocketStaff && selectedPocketStaff.device_id) ? selectedPocketStaff.device_id : (storedDev || inputDev || 'DEVICE-01');
+        let pBranch = (type === 'register' && selectedPocketStaff) ? selectedPocketStaff.branch : '';
         const res=await fetch('/process',{
             method:'POST',
             headers:{'Content-Type':'application/json'},
@@ -1542,7 +1574,8 @@ def get_reports():
                 "is_active": doc.get("is_active", 1),
                 "leave_date": doc.get("leave_date"),
                 "school_college": doc.get("school_college", "") or "",
-                "ecn_code": doc.get("ecn_code", "") or ""
+                "ecn_code": doc.get("ecn_code", "") or "",
+                "emp_id": doc.get("emp_id")
             }
             for doc in docs if doc.get("name")
         }
@@ -1550,7 +1583,7 @@ def get_reports():
         conn = sqlite3.connect(DB_PATH)
         where_sql = " WHERE LOWER(TRIM(school_college)) = LOWER(TRIM(?))" if target_company else ""
         params = (target_company,) if target_company else ()
-        employees = {r[0].strip(): {"reg_date": r[1], "group_name": r[2] if len(r)>2 else "Default", "is_active": r[3], "leave_date": r[4], "school_college": r[5] if len(r)>5 and r[5] else "", "ecn_code": r[6] if len(r)>6 and r[6] else ""} for r in conn.execute(f"SELECT name, registration_date, group_name, is_active, leave_date, school_college, ecn_code FROM registered_faces{where_sql}", params)}
+        employees = {r[0].strip(): {"reg_date": r[1], "group_name": r[2] if len(r)>2 else "Default", "is_active": r[3], "leave_date": r[4], "school_college": r[5] if len(r)>5 and r[5] else "", "ecn_code": r[6] if len(r)>6 and r[6] else "", "emp_id": r[7] if len(r)>7 else None} for r in conn.execute(f"SELECT name, registration_date, group_name, is_active, leave_date, school_college, ecn_code, emp_id FROM registered_faces{where_sql}", params)}
         conn.close()
 
     group_query = {"school_college": target_company} if target_company else {}
@@ -1593,9 +1626,11 @@ def get_reports():
         emp_data = employees.get(name, {})
         reg_date = emp_data.get('reg_date')
         emp_group = emp_data.get('group_name', 'Default')
+        emp_att_key = str(emp_data.get('emp_id')).strip() if emp_data.get('emp_id') is not None else name
+        emp_att_rec = att.get(emp_att_key) if emp_att_key in att else att.get(name)
         
         # Choose the correct group rules
-        saved_rules = att.get(name, {}).get("group_rules") if name in att else None
+        saved_rules = emp_att_rec.get("group_rules") if isinstance(emp_att_rec, dict) else None
         if date_q < today_str and saved_rules:
             if "_id" in saved_rules:
                 saved_rules = {k: v for k, v in saved_rules.items() if k != "_id"}
@@ -1612,7 +1647,7 @@ def get_reports():
         
         # Inactive employees should not be seen in reports unless explicitly requested
         if not is_active and not include_inactive:
-            if name not in att:
+            if not emp_att_rec:
                 continue
             if leave_date and date_q > leave_date:
                 continue
@@ -1629,7 +1664,7 @@ def get_reports():
             continue
 
         # If employee is inactive and has no attendance today, skip unless include_inactive
-        if not is_active and name not in att:
+        if not is_active and not emp_att_rec:
             if include_inactive:
                 records[name] = {
                     "name": name, "status_type": "Disabled", "IN": "-", "OUT": "-",
@@ -1642,8 +1677,8 @@ def get_reports():
 
 
         #Check whether the employee has an attendance record
-        if name in att:
-            records[name] = get_enhanced_record(name, date_q, att[name], group_rules=group_rules, is_holiday=is_holiday_date)
+        if emp_att_rec:
+            records[name] = get_enhanced_record(name, date_q, emp_att_rec, group_rules=group_rules, is_holiday=is_holiday_date)
             
             # If the employee is inactive on this date, always override to Disabled
             if not is_active and leave_date and date_q >= leave_date:
@@ -1658,15 +1693,15 @@ def get_reports():
                 
             #  Check whether the attendance record needs to be synchronized with DB
             needs_sync = (
-                records[name]['total_work'] != att[name].get('total_work') or
-                records[name]['status_type'] != att[name].get('status_type') or
-                'group_rules' not in att[name] or
-                'shift_total' not in att[name] or
-                'time_short' not in att[name] or
-                'total_work_live' not in att[name]
+                records[name]['total_work'] != emp_att_rec.get('total_work') or
+                records[name]['status_type'] != emp_att_rec.get('status_type') or
+                'group_rules' not in emp_att_rec or
+                'shift_total' not in emp_att_rec or
+                'time_short' not in emp_att_rec or
+                'total_work_live' not in emp_att_rec
             )
             if needs_sync:
-                pending_att_updates[f"attendance.{name}"] = records[name]
+                pending_att_updates[f"attendance.{emp_att_key}"] = records[name]
         else: 
             if is_holiday_date: status = "Holiday"
             elif is_sunday_date: status = "Sunday"
@@ -1678,7 +1713,7 @@ def get_reports():
                 "shift_in": group_rules.get("shift_in", "09:00") if group_rules else "09:00",
                 "group_rules": group_rules
             }
-            pending_att_updates[f"attendance.{name}"] = records[name]
+            pending_att_updates[f"attendance.{emp_att_key}"] = records[name]
 
     if pending_att_updates:
         attendance_col.update_one({"date": date_q}, {"$set": pending_att_updates}, upsert=True)
@@ -1719,22 +1754,36 @@ def get_employee_history():
     if not name: return jsonify({"success": False, "message": "Name required"}), 400
     
     #Fetch employee registration details from MongoDB (with SQLite fallback)
-    emp_doc = registered_faces_col.find_one({"name": name.strip()}) if registered_faces_col is not None else None
+    req_emp_id = (request.args.get('emp_id') or '').strip()
+    emp_doc = None
+    emp_id_key = None
+    if registered_faces_col is not None:
+        if req_emp_id:
+            emp_doc = registered_faces_col.find_one({"emp_id": int(req_emp_id) if req_emp_id.isdigit() else req_emp_id})
+        else:
+            emp_doc = registered_faces_col.find_one({"name": name.strip()})
     if emp_doc:
         reg_date = emp_doc.get("registration_date")
         emp_group = emp_doc.get("group_name", "Default") or "Default"
         is_active = emp_doc.get("is_active", 1)
         leave_date = emp_doc.get("leave_date")
-        emp_company = (emp_doc.get("school_college") or "").strip()
+        emp_company = (emp_doc.get("branch") or emp_doc.get("school_college") or "").strip()
+        if emp_doc.get("emp_id") is not None:
+            emp_id_key = str(emp_doc.get("emp_id")).strip()
     else:
-        conn = sqlite3.connect(DB_PATH)
-        row = conn.execute("SELECT registration_date, group_name, is_active, leave_date, school_college FROM registered_faces WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))", (name.strip(),)).fetchone()
+        conn = sqlite3.connect(DB_PATH, timeout=15)
+        if req_emp_id:
+            row = conn.execute("SELECT registration_date, group_name, is_active, leave_date, school_college, emp_id FROM registered_faces WHERE CAST(emp_id AS TEXT) = ?", (req_emp_id,)).fetchone()
+        else:
+            row = conn.execute("SELECT registration_date, group_name, is_active, leave_date, school_college, emp_id FROM registered_faces WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))", (name.strip(),)).fetchone()
         conn.close()
         reg_date = row[0] if row else None
         emp_group = row[1] if row and len(row)>1 else 'Default'
         is_active = row[2] if row and len(row)>2 else 1
         leave_date = row[3] if row and len(row)>3 else None
         emp_company = (row[4] if row and len(row)>4 and row[4] else "").strip()
+        if row and len(row)>5 and row[5] is not None:
+            emp_id_key = str(row[5]).strip()
 
     # If caller is not SuperAdmin, enforce that employee belongs to their company
     if not auth["is_superadmin"]:
@@ -1770,7 +1819,8 @@ def get_employee_history():
         doc = existing_docs.get(date_str)
         att_data = None
         if doc:
-            att_data = doc['attendance'].get(name) or doc['attendance'].get(name + " ")
+            day_att = doc.get('attendance', {}) or {}
+            att_data = (day_att.get(emp_id_key) if emp_id_key else None) or day_att.get(name) or day_att.get(name + " ")
         
         #Select the correct group rules for each date
         date_rules = None
@@ -1915,6 +1965,118 @@ def _is_spoof_detected(frame, face, img_w, img_h):
     return False
 
 
+def _normalize_branch(branch_raw):
+    """Normalize branch identifiers consistently while rejecting empty/wildcard placeholders."""
+    s = " ".join(str(branch_raw or "").strip().lower().split())
+    if not s or s in ("default", "all", "all organizations", "all companies", "pocketstore", "none", "null"):
+        return ""
+    m = re.match(r'^branch\s*(\d+)$', s)
+    if m:
+        return f"branch {int(m.group(1))}"
+    if s.isdigit():
+        return f"branch {int(s)}"
+    return s
+
+
+def _load_env_device_branches():
+    """Load trusted device_id -> branch mappings from server environment variables."""
+    mapping = {}
+    raw_map = (os.getenv("DEVICE_BRANCHES") or "").strip()
+    if raw_map:
+        if raw_map.startswith("{"):
+            try:
+                parsed = json.loads(raw_map)
+                if isinstance(parsed, dict):
+                    for k, v in parsed.items():
+                        dk = str(k or "").strip().lower()
+                        bv = str(v or "").strip()
+                        if dk and bv:
+                            mapping[dk] = bv
+            except Exception:
+                pass
+        else:
+            for item in raw_map.split(","):
+                sep = "=" if "=" in item else (":" if ":" in item else None)
+                if sep:
+                    k, v = item.split(sep, 1)
+                    dk = k.strip().lower()
+                    bv = v.strip()
+                    if dk and bv:
+                        mapping[dk] = bv
+    env_dev = (os.getenv("POCKETSTORE_DEVICE_ID") or "").strip().lower()
+    env_br = (os.getenv("POCKETSTORE_DEVICE_BRANCH") or "").strip()
+    if env_dev and env_br and env_dev not in mapping:
+        mapping[env_dev] = env_br
+    return mapping
+
+
+def _get_trusted_device_branch(device_id):
+    """Retrieve the trusted server-registered branch for scanner device_id (never trusts client request branch)."""
+    dev = str(device_id or "").strip()
+    if not dev:
+        return ""
+    db_branch = get_device_branch(dev)
+    if db_branch:
+        return str(db_branch).strip()
+    env_map = _load_env_device_branches()
+    return str(env_map.get(dev.lower()) or "").strip()
+
+
+def _resolve_unique_employee_by_id(emp_id_raw):
+    """
+    Strictly resolve a unique, active employee record by emp_id (never by name).
+    Returns (doc_dict, error_code, error_message).
+    """
+    emp_str = str(emp_id_raw or "").strip()
+    if not emp_str:
+        return None, "INVALID_EMPLOYEE_IDENTITY", "Employee identity could not be verified (missing emp_id)."
+
+    if is_mariadb_ready() and registered_faces_col is not None:
+        if hasattr(registered_faces_col, "find_all_by_emp_id"):
+            matches = registered_faces_col.find_all_by_emp_id(emp_str)
+        else:
+            query_val = int(emp_str) if emp_str.isdigit() else emp_str
+            doc = registered_faces_col.find_one({"emp_id": query_val})
+            matches = [doc] if doc else []
+        if len(matches) == 0:
+            return None, "EMPLOYEE_NOT_FOUND", f"No employee record found for emp_id '{emp_str}'."
+        if len(matches) > 1:
+            return None, "AMBIGUOUS_EMPLOYEE_IDENTITY", f"Ambiguous employee identity for emp_id '{emp_str}'."
+        emp_doc = matches[0]
+        if int(emp_doc.get("is_active", 1) or 0) != 1:
+            return None, "INACTIVE_EMPLOYEE", "Employee account is inactive."
+        return emp_doc, None, None
+
+    # Offline SQLite fallback only when MariaDB is unavailable
+    if os.path.exists(DB_PATH):
+        conn = None
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=15)
+            conn.row_factory = sqlite3.Row
+            if emp_str.isdigit():
+                rows = conn.execute("SELECT * FROM registered_faces WHERE emp_id = ? LIMIT 2", (int(emp_str),)).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM registered_faces WHERE CAST(emp_id AS TEXT) = ? LIMIT 2", (emp_str,)).fetchall()
+            if len(rows) == 0:
+                return None, "EMPLOYEE_NOT_FOUND", f"No employee record found for emp_id '{emp_str}'."
+            if len(rows) > 1:
+                return None, "AMBIGUOUS_EMPLOYEE_IDENTITY", f"Ambiguous employee identity for emp_id '{emp_str}'."
+            emp_doc = dict(rows[0])
+            if int(emp_doc.get("is_active", 1) or 0) != 1:
+                return None, "INACTIVE_EMPLOYEE", "Employee account is inactive."
+            return emp_doc, None, None
+        except Exception as e:
+            return None, "EMPLOYEE_LOOKUP_ERROR", f"Failed to verify employee record: {e}"
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return None, "EMPLOYEE_NOT_FOUND", f"No employee record found for emp_id '{emp_str}'."
+
+
 #It accepts an image from a mobile or web scanner, detects a face, checks whether it is a real face
 @bp.route('/process', methods=['POST'])          # Receive the image and request data
 def process():
@@ -1987,17 +2149,21 @@ def process():
             group_name = data.get('group_name', '').strip() or 'Default'
             today_date = datetime.now().strftime('%Y-%m-%d')
 
-            emp_id_val = data.get('emp_id')
+            emp_id_raw = data.get('emp_id')
+            emp_id_str = str(emp_id_raw).strip() if emp_id_raw is not None else ""
+            if not emp_id_str:
+                return jsonify({"success": False, "message": "Unique Employee ID (emp_id) is required for face registration."}), 400
+            emp_id_db = int(emp_id_str) if emp_id_str.isdigit() else emp_id_str
+
             device_id_val = (data.get('device_id') or '').strip() or 'DEVICE-01'
-            branch_val = (data.get('branch') or '').strip()
+            branch_val = (data.get('branch') or school_college or '').strip()
+            if not _normalize_branch(branch_val):
+                return jsonify({"success": False, "message": "Assigned employee branch is required for registration."}), 400
 
             emp_doc = None
             if registered_faces_col is not None:
                 try:
-                    if emp_id_val:
-                        emp_doc = registered_faces_col.find_one({"emp_id": int(emp_id_val)})
-                    if not emp_doc:
-                        emp_doc = registered_faces_col.find_one({"name": name})
+                    emp_doc = registered_faces_col.find_one({"emp_id": emp_id_db})
                 except Exception:
                     emp_doc = None
 
@@ -2015,23 +2181,22 @@ def process():
                 "name": name,
                 "avg_embedding": pickle.dumps(face.normed_embedding),
                 "registration_date": today_date,
-                "school_college": branch_val or school_college,
+                "school_college": branch_val,
                 "group_name": emp_group,
-                "ecn_code": str(emp_id_val) if emp_id_val and not emp_ecn else emp_ecn,
+                "ecn_code": emp_ecn or emp_id_str,
                 "is_active": 1,
                 "leave_date": None,
-                "emp_id": int(emp_id_val) if emp_id_val else None,
+                "emp_id": emp_id_db,
                 "device_id": device_id_val,
                 "branch": branch_val
             }
             if registered_faces_col is not None:
                 try:
-                    upsert_filter = {"emp_id": int(emp_id_val)} if emp_id_val else {"name": name}
-                    registered_faces_col.update_one(upsert_filter, {"$set": saved_doc}, upsert=True)
+                    registered_faces_col.update_one({"emp_id": emp_id_db}, {"$set": saved_doc}, upsert=True)
                 except Exception as pg_err:
-                    print(f"[WARN] PostgreSQL write skipped (offline): {pg_err}")
+                    print(f"[WARN] MariaDB write skipped (offline): {pg_err}")
 
-            # Sync to SQLite if file exists
+            # Sync to SQLite if file exists (strictly keyed by emp_id)
             if os.path.exists(DB_PATH):
                 conn = None
                 try:
@@ -2042,14 +2207,14 @@ def process():
                             conn.commit()
                         except: pass
 
-                    if emp_id_val:
-                        conn.execute("DELETE FROM registered_faces WHERE emp_id = ?", (int(emp_id_val),))
+                    if emp_id_str.isdigit():
+                        conn.execute("DELETE FROM registered_faces WHERE emp_id = ?", (int(emp_id_str),))
                     else:
-                        conn.execute("DELETE FROM registered_faces WHERE name = ?", (name,))
+                        conn.execute("DELETE FROM registered_faces WHERE CAST(emp_id AS TEXT) = ?", (emp_id_str,))
                     conn.execute("""
                         INSERT INTO registered_faces (name, avg_embedding, registration_date, school_college, group_name, ecn_code, is_active, leave_date, emp_id, device_id, branch)
                         VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?)
-                    """, (name, pickle.dumps(face.normed_embedding), today_date, branch_val or school_college, emp_group, str(emp_id_val) if emp_id_val else emp_ecn, int(emp_id_val) if emp_id_val else None, device_id_val, branch_val))
+                    """, (name, pickle.dumps(face.normed_embedding), today_date, branch_val, emp_group, emp_ecn or emp_id_str, emp_id_db, device_id_val, branch_val))
                     conn.commit()
                 except Exception as sq_err:
                     print(f"[SQLite] Save error: {sq_err}")
@@ -2065,7 +2230,8 @@ def process():
                 "success": True, 
                 "message": f"Registered {name}", 
                 "name": name,
-                "emp_id": str(emp_id_val or emp_ecn or ""),
+                "emp_id": emp_id_str,
+                "branch": branch_val,
                 "group_name": emp_group, 
                 "ecn_code": emp_ecn,
                 "voice": True
@@ -2099,38 +2265,60 @@ def process():
         if best_score > RECOGNITION_THRESHOLD:
             match = ai.state["known_names"][best].strip()
             known_emp_ids = ai.state.get("known_emp_ids") or []
-            matched_emp_id = known_emp_ids[best] if best < len(known_emp_ids) else ""
+            matched_emp_id = str(known_emp_ids[best]).strip() if best < len(known_emp_ids) and known_emp_ids[best] is not None else ""
             mode = (data.get('mode') or 'IN').strip().upper()
             today = datetime.now().strftime('%Y-%m-%d')
             t_str = datetime.now().strftime('%H:%M:%S')
 
-            # Fetch employee metadata early so validation responses also include employee ID
-            emp_match_doc = None
-            if registered_faces_col is not None:
-                try:
-                    if matched_emp_id and str(matched_emp_id).isdigit():
-                        emp_match_doc = registered_faces_col.find_one({"emp_id": int(matched_emp_id)})
-                    if not emp_match_doc:
-                        emp_match_doc = registered_faces_col.find_one({"name": match.strip()})
-                except Exception: emp_match_doc = None
-            emp_group = emp_match_doc.get("group_name", "Default") if emp_match_doc else "Default"
-            emp_id_display = str(matched_emp_id or "")
-            if emp_match_doc and emp_match_doc.get("emp_id") is not None:
-                emp_id_display = str(emp_match_doc.get("emp_id"))
-            if not emp_id_display and os.path.exists(DB_PATH):
-                try:
-                    conn = sqlite3.connect(DB_PATH)
-                    c = conn.cursor()
-                    c.execute("SELECT emp_id FROM registered_faces WHERE name = ?", (match.strip(),))
-                    row = c.fetchone()
-                    if row and row[0] is not None:
-                        emp_id_display = str(row[0])
-                    conn.close()
-                except Exception: pass
+            def _scan_notice(code, status_label, message, emp_id_val_out="", emp_name_out=match, http_status=200):
+                return jsonify({
+                    "success": False,
+                    "stop_scan": True,
+                    "code": code,
+                    "name": emp_name_out,
+                    "emp_id": emp_id_val_out,
+                    "mode": mode,
+                    "status_label": status_label,
+                    "message": message,
+                    "voice": True
+                }), http_status
 
-            att_key = str(emp_id_display).strip() if emp_id_display else match
+            # Step 3 & 4: Resolve employee strictly by unique emp_id (never guess by name)
+            emp_match_doc, id_err_code, id_err_msg = _resolve_unique_employee_by_id(matched_emp_id)
+            if not emp_match_doc:
+                return _scan_notice(id_err_code or "INVALID_EMPLOYEE_IDENTITY", "Invalid Employee Identity", id_err_msg or "Employee identity could not be verified.", emp_id_val_out=matched_emp_id, http_status=403)
 
-            # Check existing attendance for today before recording any new punch
+            match = str(emp_match_doc.get("name") or match).strip()
+            emp_group = emp_match_doc.get("group_name", "Default") or "Default"
+            emp_id_display = str(emp_match_doc.get("emp_id") if emp_match_doc.get("emp_id") is not None else matched_emp_id).strip()
+
+            # Step 5: Retrieve employee's assigned branch from the verified employee record
+            emp_branch_raw = (emp_match_doc.get("branch") or emp_match_doc.get("school_college") or "").strip()
+            emp_branch_norm = _normalize_branch(emp_branch_raw)
+            if not emp_branch_norm:
+                return _scan_notice("MISSING_EMPLOYEE_BRANCH", "Branch Not Assigned", f"{match}, your assigned branch is missing. Contact admin.", emp_id_val_out=emp_id_display, emp_name_out=match, http_status=403)
+
+            # Step 6: Identify scanner/device's trusted registered branch (never trust client-supplied branch)
+            scanner_device_id = (data.get("device_id") or request.headers.get("X-Device-ID") or os.getenv("POCKETSTORE_DEVICE_ID") or "").strip()
+            scanner_branch_raw = _get_trusted_device_branch(scanner_device_id)
+            scanner_branch_norm = _normalize_branch(scanner_branch_raw)
+            if not scanner_device_id or not scanner_branch_norm:
+                return _scan_notice("DEVICE_NOT_REGISTERED", "Device Not Authorized", f"Scanner device '{scanner_device_id or 'UNKNOWN'}' is not registered to any branch.", emp_id_val_out=emp_id_display, emp_name_out=match, http_status=403)
+
+            # Step 7 & 8: Enforce strict branch match across all modes (IN, LUNCH_IN, LUNCH_OUT, OUT)
+            if emp_branch_norm != scanner_branch_norm:
+                return _scan_notice(
+                    "BRANCH_MISMATCH",
+                    "Unauthorized Branch",
+                    f"{match}, you are not authorized to punch at {scanner_branch_raw}. Your assigned branch is {emp_branch_raw}.",
+                    emp_id_val_out=emp_id_display,
+                    emp_name_out=match,
+                    http_status=403
+                )
+
+            att_key = emp_id_display
+
+            # Check existing attendance for today strictly by unique emp_id
             existing_day_data = {}
             if attendance_col is not None:
                 try:
@@ -2138,35 +2326,20 @@ def process():
                 except Exception:
                     existing_day_data = {}
             existing_rec = _get_today_attendance_record(existing_day_data, att_key)
-            if not existing_rec and att_key != match:
-                existing_rec = _get_today_attendance_record(existing_day_data, match)
             has_mode = {
-                m: _has_mode_today(existing_rec, m) or (not is_mariadb_ready() and _has_mode_csv_today(match, today, m))
+                m: _has_mode_today(existing_rec, m)
                 for m in ('IN', 'LUNCH_IN', 'LUNCH_OUT', 'OUT')
             }
 
-            def _scan_notice(code, status_label, message):
-                return jsonify({
-                    "success": False,
-                    "stop_scan": True,
-                    "code": code,
-                    "name": match,
-                    "emp_id": emp_id_display,
-                    "mode": mode,
-                    "status_label": status_label,
-                    "message": message,
-                    "voice": True
-                })
-
             # Prerequisite sequence rules: Check-In before Lunch/Out, and no Lunch/Out after Check-Out
             if mode in ('OUT', 'LUNCH_IN', 'LUNCH_OUT') and not has_mode['IN']:
-                return _scan_notice("CHECK_IN_FIRST", "Please Check In First", f"{match}, please check in first.")
+                return _scan_notice("CHECK_IN_FIRST", "Please Check In First", f"{match}, please check in first.", emp_id_val_out=emp_id_display)
 
             if has_mode['OUT'] and mode in ('OUT', 'LUNCH_IN', 'LUNCH_OUT'):
-                return _scan_notice("ALREADY_CHECKED_OUT", "Already Checked Out Today", f"{match}, you have already checked out today.")
+                return _scan_notice("ALREADY_CHECKED_OUT", "Already Checked Out Today", f"{match}, you have already checked out today.", emp_id_val_out=emp_id_display)
 
             if mode == 'LUNCH_OUT' and not has_mode['LUNCH_IN']:
-                return _scan_notice("LUNCH_IN_FIRST", "Please Lunch In First", f"{match}, please lunch in first.")
+                return _scan_notice("LUNCH_IN_FIRST", "Please Lunch In First", f"{match}, please lunch in first.", emp_id_val_out=emp_id_display)
 
             # Once-per-day rule for every attendance process (IN, LUNCH_IN, LUNCH_OUT, OUT)
             already_done_rules = {
@@ -2177,7 +2350,7 @@ def process():
             }
             if mode in already_done_rules and has_mode.get(mode):
                 code, status_label, msg = already_done_rules[mode]
-                return _scan_notice(code, status_label, msg)
+                return _scan_notice(code, status_label, msg, emp_id_val_out=emp_id_display)
 
             now = time.time()
             punch_key = f"{att_key}:{mode}"
@@ -2239,7 +2412,7 @@ def process():
             filename = f"{t_str.replace(':','-')}_{match}_{mode}.jpg"
             
             # Synchronize attendance directly with PocketStore API (bounded worker pool)
-            _bg_executor.submit(sync_punch_event, match, mode, t_str, today)
+            _bg_executor.submit(sync_punch_event, match, mode, t_str, today, emp_id_display, scanner_device_id)
             
             # Save proof photo
             try:
@@ -2468,22 +2641,36 @@ def get_employee_stats():
     end_date = request.args.get('end_date')
     
     # Get registration date for the employee from MongoDB (with SQLite fallback)
-    emp_doc = registered_faces_col.find_one({"name": name.strip()}) if registered_faces_col is not None else None
+    req_emp_id = (request.args.get('emp_id') or '').strip()
+    emp_doc = None
+    emp_id_key = None
+    if registered_faces_col is not None:
+        if req_emp_id:
+            emp_doc = registered_faces_col.find_one({"emp_id": int(req_emp_id) if req_emp_id.isdigit() else req_emp_id})
+        else:
+            emp_doc = registered_faces_col.find_one({"name": name.strip()})
     if emp_doc:
         reg_date = emp_doc.get("registration_date")
         emp_group = emp_doc.get("group_name", "Default") or "Default"
         is_active = emp_doc.get("is_active", 1)
         leave_date = emp_doc.get("leave_date")
-        emp_company = (emp_doc.get("school_college") or "").strip()
+        emp_company = (emp_doc.get("branch") or emp_doc.get("school_college") or "").strip()
+        if emp_doc.get("emp_id") is not None:
+            emp_id_key = str(emp_doc.get("emp_id")).strip()
     else:
-        conn = sqlite3.connect(DB_PATH)
-        row = conn.execute("SELECT registration_date, group_name, is_active, leave_date, school_college FROM registered_faces WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))", (name.strip(),)).fetchone()
+        conn = sqlite3.connect(DB_PATH, timeout=15)
+        if req_emp_id:
+            row = conn.execute("SELECT registration_date, group_name, is_active, leave_date, school_college, emp_id FROM registered_faces WHERE CAST(emp_id AS TEXT) = ?", (req_emp_id,)).fetchone()
+        else:
+            row = conn.execute("SELECT registration_date, group_name, is_active, leave_date, school_college, emp_id FROM registered_faces WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))", (name.strip(),)).fetchone()
         conn.close()
         reg_date = row[0] if row else None
         emp_group = row[1] if row and len(row)>1 else 'Default'
         is_active = row[2] if row and len(row)>2 else 1
         leave_date = row[3] if row and len(row)>3 else None
         emp_company = (row[4] if row and len(row)>4 and row[4] else "").strip()
+        if row and len(row)>5 and row[5] is not None:
+            emp_id_key = str(row[5]).strip()
 
     if not auth["is_superadmin"]:
         caller_company = auth["school_college"].strip().lower()
@@ -2533,7 +2720,7 @@ def get_employee_stats():
         #Retrieve the employee's attendance data
         att_data = None
         if isinstance(doc.get("attendance"), dict):
-            att_data = doc["attendance"].get(name) or doc["attendance"].get(name + " ")
+            att_data = (doc["attendance"].get(emp_id_key) if emp_id_key else None) or doc["attendance"].get(name) or doc["attendance"].get(name + " ")
 
 
         #Skip processing for inactive employees on leave
@@ -2905,7 +3092,8 @@ def create_employee():
         "branch": branch
     }
     if registered_faces_col is not None:
-        registered_faces_col.update_one({"name": name}, {"$set": saved_doc}, upsert=True)
+        upsert_filter = {"emp_id": int(emp_id)} if emp_id and str(emp_id).isdigit() else {"name": name}
+        registered_faces_col.update_one(upsert_filter, {"$set": saved_doc}, upsert=True)
     if os.path.exists(DB_PATH):
         try:
             conn = sqlite3.connect(DB_PATH)
@@ -2914,6 +3102,28 @@ def create_employee():
             conn.close()
         except: pass
     return jsonify({"success": True, "message": f"Employee {name} added successfully", "employee": saved_doc})
+
+# Trusted Scanner Device-to-Branch Registration endpoint (Admin/SuperAdmin only)
+@bp.route('/api/devices/register', methods=['POST'])
+def register_device_branch():
+    auth, err = get_request_auth()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    device_id = str(data.get('device_id') or '').strip()
+    if not device_id:
+        return jsonify({"success": False, "message": "device_id is required"}), 400
+    if auth["is_superadmin"]:
+        target_branch = str(data.get('branch') or '').strip()
+    else:
+        target_branch = str(auth.get("school_college") or '').strip()
+    if not _normalize_branch(target_branch):
+        return jsonify({"success": False, "message": "A valid branch is required to bind a scanner device"}), 400
+    try:
+        set_device_branch(device_id, target_branch, updated_by=auth.get("username", ""))
+        return jsonify({"success": True, "device_id": device_id, "branch": target_branch})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
 
 # PocketStore Staff List endpoint (branch and device support)
 @bp.route('/api/pocketstore/staff', methods=['GET'])
@@ -2928,11 +3138,9 @@ def get_pocketstore_staff():
             reg_names = set()
             if registered_faces_col is not None:
                 try:
-                    for doc in registered_faces_col.find({}, {"emp_id": 1, "ecn_code": 1, "name": 1}):
+                    for doc in registered_faces_col.find({}, {"emp_id": 1, "name": 1}):
                         if doc.get("emp_id") is not None:
                             reg_emp_ids.add(str(doc.get("emp_id")).strip())
-                        if doc.get("ecn_code"):
-                            reg_emp_ids.add(str(doc.get("ecn_code")).strip())
                         if doc.get("name"):
                             reg_names.add(str(doc.get("name")).strip().lower())
                 except Exception:
@@ -2940,13 +3148,11 @@ def get_pocketstore_staff():
             elif os.path.exists(DB_PATH):
                 try:
                     conn = sqlite3.connect(DB_PATH)
-                    for r in conn.execute("SELECT emp_id, ecn_code, name FROM registered_faces WHERE is_active = 1").fetchall():
+                    for r in conn.execute("SELECT emp_id, name FROM registered_faces WHERE is_active = 1").fetchall():
                         if r[0] is not None:
                             reg_emp_ids.add(str(r[0]).strip())
                         if r[1]:
-                            reg_emp_ids.add(str(r[1]).strip())
-                        if r[2]:
-                            reg_names.add(str(r[2]).strip().lower())
+                            reg_names.add(str(r[1]).strip().lower())
                     conn.close()
                 except Exception:
                     pass
@@ -3682,7 +3888,8 @@ def get_range_reports():             #get employee attendance report for a selec
                 "is_active": d.get("is_active", 1),
                 "leave_date": d.get("leave_date"),
                 "school_college": d.get("school_college", "") or "",
-                "ecn_code": d.get("ecn_code", "") or ""
+                "ecn_code": d.get("ecn_code", "") or "",
+                "emp_id": d.get("emp_id")
             }
             for d in docs if d.get("name")
         }
@@ -3696,8 +3903,8 @@ def get_range_reports():             #get employee attendance report for a selec
         if not include_inactive:
             where_clauses.append("is_active = 1")
         where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-        raw_rows = conn.execute(f"SELECT name, registration_date, group_name, is_active, leave_date, school_college, ecn_code FROM registered_faces{where_sql}", tuple(params)).fetchall()
-        employees = {r[0].strip(): {"reg_date": r[1], "group_name": r[2] if len(r)>2 else "Default", "is_active": r[3], "leave_date": r[4], "school_college": r[5] if len(r)>5 and r[5] else "", "ecn_code": r[6] if len(r)>6 and r[6] else ""} for r in raw_rows}
+        raw_rows = conn.execute(f"SELECT name, registration_date, group_name, is_active, leave_date, school_college, ecn_code, emp_id FROM registered_faces{where_sql}", tuple(params)).fetchall()
+        employees = {r[0].strip(): {"reg_date": r[1], "group_name": r[2] if len(r)>2 else "Default", "is_active": r[3], "leave_date": r[4], "school_college": r[5] if len(r)>5 and r[5] else "", "ecn_code": r[6] if len(r)>6 and r[6] else "", "emp_id": r[7] if len(r)>7 else None} for r in raw_rows}
         conn.close()
     all_groups = {g['group_name']: g for g in groups_col.find()} if groups_col is not None else {}
     names = list(employees.keys())
@@ -3757,7 +3964,9 @@ def get_range_reports():             #get employee attendance report for a selec
             doc = existing_docs.get(date_str)    
             att_data = None
             if doc:
-                att_data = doc.get("attendance", {}).get(clean_n) or doc.get("attendance", {}).get(clean_n + " ")
+                day_att = doc.get("attendance", {}) or {}
+                r_emp_id = str(emp_data.get("emp_id")).strip() if emp_data.get("emp_id") is not None else ""
+                att_data = (day_att.get(r_emp_id) if r_emp_id else None) or day_att.get(clean_n) or day_att.get(clean_n + " ")
                 
 
                 # Determine which group rules apply to the date
