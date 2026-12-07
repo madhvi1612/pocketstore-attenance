@@ -976,11 +976,11 @@ class MariaDBUsersCollection:
                         allowed_apis = COALESCE(NULLIF(VALUES(allowed_apis), ''), users.allowed_apis)
                 """, (
                     doc.get("username"),
-                    doc.get("password_hash"),
-                    doc.get("name"),
+                    doc.get("password_hash") or "",
+                    doc.get("name") or "",
                     doc.get("role", "admin"),
-                    doc.get("school_college", ""),
-                    doc.get("email", ""),
+                    doc.get("school_college") or "",
+                    doc.get("email") or "",
                     doc.get("status", "active"),
                     api_key,
                     allowed_apis
