@@ -30,6 +30,11 @@ def _run_scheduler():
     startup_catchup()
     while True:
         time.sleep(600)  # Every 10 mins
+        try:
+            from services.pocketstore_sync import fetch_pocketstore_staff
+            fetch_pocketstore_staff()
+        except Exception as sync_err:
+            print(f"[Scheduler] Staff sync skipped: {sync_err}")
         check_and_send_daily_report()
         check_and_send_missing_punches()
 

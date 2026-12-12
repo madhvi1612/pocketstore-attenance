@@ -53,7 +53,7 @@ from core.postgres_db import get_device_branch, set_device_branch, resolve_devic
 import core.ai_model as ai                      #imports ai_model.py for face-recognition and embedding generation.    
 from core.time_utils import to_sec, format_sec, calculate_work_duration, get_enhanced_record       # time-related calculation utilities.
 from services.report_service import check_and_send_daily_report   #daily-attendance report generation and email
-from services.pocketstore_sync import sync_punch_event
+from services.pocketstore_sync import sync_punch_event, verify_employee_realtime_status, prepare_staff_for_registration, fetch_pocketstore_staff, maybe_sync_pocketstore_staff
 
 bp = Blueprint('api', __name__)      #creates a Flask Blueprint named api that allows you to organize routes separately from your main Flask application.
 
@@ -992,11 +992,12 @@ function renderStaffOptions(list, query = '') {
     filteredPocketStaff.forEach(s => {
         const sName = (s.name || '').trim();
         const sBranch = (s.branch || currentStaffBranch || '').trim();
-        const info = { emp_id: s.emp_id, name: sName, branch: sBranch, device_id: dev };
+        const sEcn = String(s.ecn_code || s.id || s.staff_id || '').trim();
+        const info = { emp_id: s.emp_id, ecn_code: sEcn, name: sName, branch: sBranch, device_id: dev };
 
         const item = document.createElement('div');
         item.className = 'staff-dd-item';
-        if(selectedPocketStaff && selectedPocketStaff.emp_id == s.emp_id) {
+        if(selectedPocketStaff && ((sEcn && selectedPocketStaff.ecn_code == sEcn) || selectedPocketStaff.emp_id == s.emp_id)) {
             item.classList.add('selected');
         }
 
@@ -1315,6 +1316,7 @@ async function action(type) {
         const selectedGroup = document.getElementById('empGroup') ? document.getElementById('empGroup').value : 'Default';
         const storedDev = getActiveKioskDeviceId();
         let pEmpId = (type === 'register' && selectedPocketStaff) ? selectedPocketStaff.emp_id : null;
+        let pEcnCode = (type === 'register' && selectedPocketStaff) ? (selectedPocketStaff.ecn_code || '') : '';
         let pDev = (type === 'register' && selectedPocketStaff && selectedPocketStaff.device_id) ? selectedPocketStaff.device_id : storedDev;
         let pBranch = (type === 'register' && selectedPocketStaff) ? selectedPocketStaff.branch : '';
         const res=await fetch('/process',{
@@ -1324,6 +1326,7 @@ async function action(type) {
                 type,
                 name:document.getElementById('name').value,
                 emp_id:pEmpId,
+                ecn_code:pEcnCode,
                 device_id:pDev,
                 branch:pBranch,
                 group_name:selectedGroup,
@@ -2022,16 +2025,28 @@ def _get_trusted_device_branch(device_id):
     return str(env_map.get(dev.lower()) or "").strip()
 
 
-def _resolve_unique_employee_by_id(emp_id_raw):
+def _resolve_unique_employee_by_id(emp_id_raw, ecn_code_raw=None):
     """
-    Strictly resolve a unique, active employee record by emp_id (never by name).
+    Strictly resolve a unique, active employee record by external `ecn_code` (API `id`),
+    falling back to unique `emp_id` only when `ecn_code` is not available (never by name).
     Returns (doc_dict, error_code, error_message).
     """
+    ecn_str = str(ecn_code_raw or "").strip()
     emp_str = str(emp_id_raw or "").strip()
-    if not emp_str:
-        return None, "INVALID_EMPLOYEE_IDENTITY", "Employee identity could not be verified (missing emp_id)."
+    if not ecn_str and not emp_str:
+        return None, "INVALID_EMPLOYEE_IDENTITY", "Employee identity could not be verified (missing ecn_code/emp_id)."
 
     if registered_faces_col is not None:
+        if ecn_str:
+            doc = registered_faces_col.find_one({"ecn_code": ecn_str})
+            if not doc:
+                return None, "EMPLOYEE_NOT_FOUND", f"No employee record found for ecn_code '{ecn_str}'."
+            raw_act = doc.get("is_active")
+            active_int = 1 if raw_act is None else int(raw_act)
+            if active_int != 1:
+                return None, "INACTIVE_EMPLOYEE", "Employee is deleted or inactive. Face recognition is not allowed."
+            return doc, None, None
+
         if hasattr(registered_faces_col, "find_all_by_emp_id"):
             matches = registered_faces_col.find_all_by_emp_id(emp_str)
         else:
@@ -2041,13 +2056,19 @@ def _resolve_unique_employee_by_id(emp_id_raw):
         if len(matches) == 0:
             return None, "EMPLOYEE_NOT_FOUND", f"No employee record found for emp_id '{emp_str}'."
         if len(matches) > 1:
-            return None, "AMBIGUOUS_EMPLOYEE_IDENTITY", f"Ambiguous employee identity for emp_id '{emp_str}'."
+            emb_matches = [m for m in matches if m.get("avg_embedding") is not None]
+            if len(emb_matches) == 1:
+                matches = emb_matches
+            else:
+                return None, "AMBIGUOUS_EMPLOYEE_IDENTITY", f"Ambiguous employee identity for emp_id '{emp_str}'."
         emp_doc = matches[0]
-        if int(emp_doc.get("is_active", 1) or 0) != 1:
-            return None, "INACTIVE_EMPLOYEE", "Employee account is inactive."
+        raw_act = emp_doc.get("is_active")
+        active_int = 1 if raw_act is None else int(raw_act)
+        if active_int != 1:
+            return None, "INACTIVE_EMPLOYEE", "Employee is deleted or inactive. Face recognition is not allowed."
         return emp_doc, None, None
 
-    return None, "EMPLOYEE_NOT_FOUND", f"No employee record found for emp_id '{emp_str}'."
+    return None, "EMPLOYEE_NOT_FOUND", f"No employee record found for '{ecn_str or emp_str}'."
 
 
 #It accepts an image from a mobile or web scanner, detects a face, checks whether it is a real face
@@ -2131,50 +2152,95 @@ def process():
             group_name = data.get('group_name', '').strip() or 'Default'
             today_date = datetime.now().strftime('%Y-%m-%d')
 
+            ext_id_raw = data.get('ecn_code') or data.get('external_id') or data.get('staff_id') or data.get('id')
+            ext_id_str = str(ext_id_raw).strip() if ext_id_raw is not None else ""
             emp_id_raw = data.get('emp_id')
             emp_id_str = str(emp_id_raw).strip() if emp_id_raw is not None else ""
+            if not emp_id_str and not ext_id_str:
+                return jsonify({"success": False, "message": "Unique Employee ID (emp_id or ecn_code) is required for face registration."}), 400
             if not emp_id_str:
-                return jsonify({"success": False, "message": "Unique Employee ID (emp_id) is required for face registration."}), 400
-            emp_id_db = int(emp_id_str) if emp_id_str.isdigit() else emp_id_str
+                emp_id_str = ext_id_str
+            emp_id_db = int(emp_id_str) if emp_id_str.lstrip("-").isdigit() else None
 
             device_id_val = (data.get('device_id') or '').strip() or 'DEVICE-01'
             branch_val = (data.get('branch') or school_college or '').strip()
-            if not _normalize_branch(branch_val):
-                return jsonify({"success": False, "message": "Assigned employee branch is required for registration."}), 400
 
-            emp_doc = None
-            if registered_faces_col is not None:
+            # Step 1-6 of Face Registration Integration:
+            # Sync external Staff API -> Prisma ORM, verify is_active == 1, and obtain/create DB record
+            reg_prep = prepare_staff_for_registration(external_id=ext_id_str, emp_id=emp_id_str)
+            if not reg_prep.get("allowed"):
+                _audit(
+                    "EMPLOYEE_REGISTER_BLOCKED",
+                    f"Blocked face registration for {ext_id_str or emp_id_str}",
+                    status="REJECTED",
+                    category="EMPLOYEE",
+                    emp_id=emp_id_str,
+                    emp_name=name,
+                    branch=branch_val,
+                    device_id=device_id_val,
+                    message=reg_prep.get("message", "Employee is inactive or unavailable for registration.")
+                )
+                return jsonify({
+                    "success": False,
+                    "message": reg_prep.get("message", "Employee is inactive / deleted and cannot register.")
+                }), reg_prep.get("http_status", 403)
+
+            synced_emp = reg_prep.get("employee")
+            emp_doc = synced_emp
+            if emp_doc is None and registered_faces_col is not None:
                 try:
-                    emp_doc = registered_faces_col.find_one({"emp_id": emp_id_db})
+                    if ext_id_str:
+                        emp_doc = registered_faces_col.find_one({"ecn_code": ext_id_str})
+                    if emp_doc is None and emp_id_db is not None:
+                        emp_doc = registered_faces_col.find_one({"emp_id": emp_id_db})
                 except Exception:
                     emp_doc = None
 
+            if emp_doc:
+                name = str(emp_doc.get("name") or name).strip()
+                branch_val = str(branch_val or emp_doc.get("branch") or emp_doc.get("school_college") or "").strip()
+                if emp_doc.get("emp_id") is not None:
+                    emp_id_db = emp_doc.get("emp_id")
+                    emp_id_str = str(emp_id_db)
+
+            if not _normalize_branch(branch_val):
+                return jsonify({"success": False, "message": "Assigned employee branch is required for registration."}), 400
+
             if emp_doc and emp_doc.get("group_name"):
                 emp_group = emp_doc.get("group_name")
-                emp_ecn = emp_doc.get("ecn_code", "") or ""
             else:
                 emp_group = group_name
-                try:
-                    emp_ecn = get_next_group_ecn(group_name) if group_name != 'Default' else ""
-                except Exception:
-                    emp_ecn = ""
+
+            emp_ecn = str((emp_doc.get("ecn_code") if emp_doc else "") or ext_id_str or emp_id_str).strip()
+            db_emp_pk = emp_doc.get("id") if emp_doc and emp_doc.get("id") is not None else None
 
             saved_doc = {
                 "name": name,
                 "avg_embedding": pickle.dumps(face.normed_embedding),
-                "registration_date": today_date,
+                "registration_date": str((emp_doc.get("registration_date") if emp_doc else "") or today_date),
                 "school_college": branch_val,
                 "group_name": emp_group,
-                "ecn_code": emp_ecn or emp_id_str,
+                "ecn_code": emp_ecn,
                 "is_active": 1,
-                "leave_date": None,
+                "leave_date": emp_doc.get("leave_date") if emp_doc else None,
                 "emp_id": emp_id_db,
                 "device_id": device_id_val,
                 "branch": branch_val
             }
             if registered_faces_col is not None:
                 try:
-                    registered_faces_col.update_one({"emp_id": emp_id_db}, {"$set": saved_doc}, upsert=True)
+                    if db_emp_pk is not None:
+                        upd_filter = {"id": int(db_emp_pk)}
+                    elif emp_ecn:
+                        upd_filter = {"ecn_code": emp_ecn}
+                    elif emp_id_db is not None:
+                        upd_filter = {"emp_id": emp_id_db}
+                    else:
+                        upd_filter = {"name": name}
+                    registered_faces_col.update_one(upd_filter, {"$set": saved_doc}, upsert=True)
+                    updated_row = registered_faces_col.find_one(upd_filter)
+                    if updated_row and updated_row.get("id") is not None:
+                        db_emp_pk = updated_row.get("id")
                 except Exception as pg_err:
                     print(f"[PostgreSQL] Save error: {pg_err}")
                     return jsonify({"success": False, "message": f"Database error saving registration: {pg_err}"}), 500
@@ -2192,11 +2258,12 @@ def process():
                 branch=branch_val,
                 device_id=device_id_val,
                 message=f"Face registered into group {emp_group}",
-                details={"group_name": emp_group, "ecn_code": emp_ecn or emp_id_str}
+                details={"db_id": db_emp_pk, "group_name": emp_group, "ecn_code": emp_ecn}
             )
             return jsonify({
                 "success": True, 
                 "message": f"Registered {name}", 
+                "id": db_emp_pk,
                 "name": name,
                 "emp_id": emp_id_str,
                 "branch": branch_val,
@@ -2233,7 +2300,9 @@ def process():
         if best_score > RECOGNITION_THRESHOLD:
             match = ai.state["known_names"][best].strip()
             known_emp_ids = ai.state.get("known_emp_ids") or []
+            known_ecn_codes = ai.state.get("known_ecn_codes") or []
             matched_emp_id = str(known_emp_ids[best]).strip() if best < len(known_emp_ids) and known_emp_ids[best] is not None else ""
+            matched_ecn_code = str(known_ecn_codes[best]).strip() if best < len(known_ecn_codes) and known_ecn_codes[best] is not None else ""
             mode = (data.get('mode') or 'IN').strip().upper()
             today = datetime.now().strftime('%Y-%m-%d')
             t_str = datetime.now().strftime('%H:%M:%S')
@@ -2266,14 +2335,45 @@ def process():
                     "voice": True
                 }), http_status
 
-            # Step 3 & 4: Resolve employee strictly by unique emp_id (never guess by name)
-            emp_match_doc, id_err_code, id_err_msg = _resolve_unique_employee_by_id(matched_emp_id)
+            # Step 3 & 4: Resolve local employee by external identifier `ecn_code` (never guess by name)
+            emp_match_doc, id_err_code, id_err_msg = _resolve_unique_employee_by_id(matched_emp_id, ecn_code_raw=matched_ecn_code)
             if not emp_match_doc:
-                return _scan_notice(id_err_code or "INVALID_EMPLOYEE_IDENTITY", "Invalid Employee Identity", id_err_msg or "Employee identity could not be verified.", emp_id_val_out=matched_emp_id, http_status=403)
+                if id_err_code == "INACTIVE_EMPLOYEE":
+                    try:
+                        ai.reload_brain()
+                    except Exception:
+                        pass
+                    return _scan_notice(
+                        "EMPLOYEE_DELETED_OR_INACTIVE",
+                        "Face Recognition Blocked",
+                        "Employee is deleted or inactive. Face recognition is not allowed.",
+                        emp_id_val_out=matched_emp_id or matched_ecn_code,
+                        emp_name_out=match,
+                        http_status=403
+                    )
+                return _scan_notice(id_err_code or "INVALID_EMPLOYEE_IDENTITY", "Invalid Employee Identity", id_err_msg or "Employee identity could not be verified.", emp_id_val_out=matched_emp_id or matched_ecn_code, http_status=403)
 
             match = str(emp_match_doc.get("name") or match).strip()
             emp_group = emp_match_doc.get("group_name", "Default") or "Default"
             emp_id_display = str(emp_match_doc.get("emp_id") if emp_match_doc.get("emp_id") is not None else matched_emp_id).strip()
+            emp_ecn_code = str(emp_match_doc.get("ecn_code") or matched_ecn_code or emp_id_display).strip()
+
+            # Real-time fail-closed Staff API status check:
+            # is_delete=true -> update local is_active=0 and block; API unreachable -> fail closed (503)
+            rt_check = verify_employee_realtime_status(ecn_code=emp_ecn_code, emp_id=emp_id_display)
+            if not rt_check.get("allowed"):
+                return _scan_notice(
+                    rt_check.get("code", "STAFF_VERIFICATION_FAILED"),
+                    "Face Recognition Blocked",
+                    rt_check.get("message", "Employee is deleted or inactive. Face recognition is not allowed."),
+                    emp_id_val_out=emp_id_display,
+                    emp_name_out=match,
+                    http_status=rt_check.get("http_status", 403),
+                    extra_details={"ecn_code": emp_ecn_code}
+                )
+            if rt_check.get("employee"):
+                emp_match_doc = rt_check["employee"]
+                match = str(emp_match_doc.get("name") or match).strip()
 
             # Step 5: Retrieve employee's assigned branch from the verified employee record
             emp_branch_raw = (emp_match_doc.get("branch") or emp_match_doc.get("school_college") or "").strip()
@@ -3041,6 +3141,7 @@ def get_employees():
         company = auth["school_college"]
 
     status = (request.args.get('status') or 'active').strip().lower()
+    maybe_sync_pocketstore_staff(cache_ttl=60, force=False, timeout=4)
     print(f"[DEBUG get_employees] company={repr(company)}, status={repr(status)}")
     emps = []
     if registered_faces_col is not None:
@@ -3059,12 +3160,14 @@ def get_employees():
                 query["school_college"] = {"$regex": f"^{re.escape(clean_comp)}$", "$options": "i"}
         docs = list(registered_faces_col.find(query).sort([("emp_id", 1), ("name", 1)]))
         emps = [{
+            "id": d.get("id"),
             "name": d.get("name", "").strip(),
             "reg_date": d.get("registration_date", ""),
             "group_name": d.get("group_name", "Default") or "Default",
             "school_college": d.get("school_college", "") or "",
             "ecn_code": d.get("ecn_code", "") or "",
             "is_active": d.get("is_active", 1),
+            "has_face": bool(d.get("avg_embedding") is not None),
             "leave_date": d.get("leave_date"),
             "emp_id": d.get("emp_id"),
             "updated_at": d.get("updated_at", "")
@@ -3094,7 +3197,9 @@ def create_employee():
     ecn_code = (data.get('ecn_code') or '').strip().upper()
     reg_date = data.get('registration_date') or datetime.now().strftime('%Y-%m-%d')
 
-    if not ecn_code and group_name != 'Default':
+    if not ecn_code and data.get('emp_id') is not None and str(data.get('emp_id')).strip() != "":
+        ecn_code = str(data.get('emp_id')).strip()
+    elif not ecn_code and group_name != 'Default':
         try:
             ecn_code = get_next_group_ecn(group_name)
         except: pass
@@ -3254,33 +3359,65 @@ def register_device_branch():
     except Exception as e:
         return jsonify({"success": False, "message": str(e)}), 500
 
-# PocketStore Staff List endpoint (branch and device support)
+# PocketStore Staff List endpoint (fetches, syncs via Prisma ORM, and marks registered faces)
 @bp.route('/api/pocketstore/staff', methods=['GET'])
 def get_pocketstore_staff():
     branch = request.args.get('branch', '').strip() or None
     device_id = request.args.get('device_id', '').strip() or None
+    include_deleted = request.args.get('include_deleted', '0').strip() == '1'
     try:
-        from services.pocketstore_sync import fetch_pocketstore_staff
-        res = fetch_pocketstore_staff(device_id=device_id, branch=branch)
+        res = fetch_pocketstore_staff(device_id=device_id, branch=branch, include_deleted=include_deleted)
         if res.get("success") and isinstance(res.get("staff"), list):
-            reg_emp_ids = set()
+            reg_ecns = set()
+            reg_legacy_emp_ids = set()
             reg_names = set()
             if registered_faces_col is not None:
                 try:
-                    for doc in registered_faces_col.find({}, {"emp_id": 1, "name": 1}):
-                        if doc.get("emp_id") is not None:
-                            reg_emp_ids.add(str(doc.get("emp_id")).strip())
-                        if doc.get("name"):
+                    for doc in registered_faces_col.find({}, {"ecn_code": 1, "emp_id": 1, "name": 1, "avg_embedding": 1, "is_active": 1}):
+                        raw_act = doc.get("is_active")
+                        is_act = 1 if raw_act is None else int(raw_act)
+                        if is_act != 1 or doc.get("avg_embedding") is None:
+                            continue
+                        doc_ecn = str(doc.get("ecn_code") or "").strip()
+                        if doc_ecn:
+                            reg_ecns.add(doc_ecn)
+                        elif doc.get("emp_id") is not None:
+                            reg_legacy_emp_ids.add(str(doc.get("emp_id")).strip())
+                        elif doc.get("name"):
                             reg_names.add(str(doc.get("name")).strip().lower())
                 except Exception:
                     pass
             for s in res["staff"]:
+                ecn = str(s.get("ecn_code") or s.get("id") or "").strip()
                 eid = str(s.get("emp_id") or "").strip()
                 sname = str(s.get("name") or "").strip().lower()
-                s["is_registered"] = (eid in reg_emp_ids) if eid else (sname in reg_names)
+                if ecn and ecn in reg_ecns:
+                    s["is_registered"] = True
+                elif not ecn and eid and eid in reg_legacy_emp_ids:
+                    s["is_registered"] = True
+                else:
+                    s["is_registered"] = bool(not ecn and not eid and sname in reg_names)
         return jsonify(res)
     except Exception as e:
         return jsonify({"success": False, "message": str(e), "staff": []}), 500
+
+
+@bp.route('/api/staff/sync', methods=['POST', 'GET'])
+def api_sync_external_staff():
+    auth, err = get_request_auth()
+    if err:
+        return err
+    branch = (request.args.get('branch') or (request.get_json(silent=True) or {}).get('branch') or '').strip() or None
+    if not auth.get("is_superadmin") and not branch:
+        branch = (auth.get("school_college") or '').strip() or None
+    res = fetch_pocketstore_staff(branch=branch, include_deleted=True)
+    if not res.get("success"):
+        return jsonify(res), 502
+    return jsonify({
+        "success": True,
+        "count": res.get("count", 0),
+        "sync_stats": res.get("sync_stats", {}),
+    })
 
 # Update employee metadata (group, ecn, company)
 @bp.route('/api/update_employee_meta', methods=['POST'])
@@ -3699,7 +3836,8 @@ def upload_auto_report():
     file.save(path)
     return jsonify({"success": True, "path": path})
 
-#marks an employee as inactive in the database
+#marks an employee as inactive in the database (soft delete only)
+@bp.route('/api/delete_employee', methods=['POST'])
 @bp.route('/api/stop_employee', methods=['POST'])
 def stop_employee():
     auth, err = get_request_auth()
@@ -3709,27 +3847,32 @@ def stop_employee():
     if perm_err:
         return perm_err
     data = request.json or {}
-    name = data.get('name', '').strip()
+    name = (data.get('name') or '').strip()
+    emp_id_raw = data.get('emp_id')
+    emp_id_str = str(emp_id_raw).strip() if emp_id_raw is not None else ""
     leave_date = data.get('leave_date') or datetime.now().strftime('%Y-%m-%d')
-    if not name: return jsonify({"success": False, "message": "Name required"}), 400
+    if not name and not emp_id_str:
+        return jsonify({"success": False, "message": "Name or emp_id required"}), 400
     try:
         if registered_faces_col is not None:
-            registered_faces_col.update_one({"name": name}, {"$set": {"is_active": 0, "leave_date": leave_date}})
+            flt = {"emp_id": int(emp_id_str) if emp_id_str.isdigit() else emp_id_str} if emp_id_str else {"name": name}
+            registered_faces_col.update_one(flt, {"$set": {"is_active": 0, "leave_date": leave_date}})
         try:
             ai.reload_brain()
         except Exception as ai_e:
             print(f"[WARN] reload_brain error: {ai_e}")
         _audit(
             "EMPLOYEE_DEACTIVATED",
-            f"Marked {name} as Inactive",
+            f"Soft deleted {name or emp_id_str}",
             status="SUCCESS",
             category="EMPLOYEE",
             auth=auth,
+            emp_id=emp_id_str,
             emp_name=name,
-            message=f"Leave date: {leave_date}",
-            details={"leave_date": leave_date}
+            message=f"Soft deleted (is_active=0), leave date: {leave_date}",
+            details={"leave_date": leave_date, "soft_delete": True}
         )
-        return jsonify({"success": True, "message": f"Employee {name} marked as Inactive"})
+        return jsonify({"success": True, "message": f"Employee {name or emp_id_str} soft-deleted (Inactive)"})
     except Exception as e:
         return jsonify({"success": False, "message": str(e)})
 

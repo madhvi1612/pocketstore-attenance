@@ -111,3 +111,10 @@ def startup_catchup():
 
     # 2. Check Discrepancy Alert
     check_and_send_missing_punches()
+
+    # 3. Sync PocketStore staff is_delete/is_active and ecn_code=emp_id on startup
+    try:
+        from services.pocketstore_sync import fetch_pocketstore_staff
+        fetch_pocketstore_staff()
+    except Exception as sync_err:
+        print(f">> [CATCH-UP] Staff sync skipped: {sync_err}")

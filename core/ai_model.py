@@ -46,6 +46,7 @@ except Exception as e:
 state = {
     "known_names": [],
     "known_emp_ids": [],
+    "known_ecn_codes": [],
     "known_embeddings": None,
     "last_punch_timestamps": {}
 }
@@ -58,15 +59,16 @@ from core.database import registered_faces_col
 # Load registered face embeddings from PostgreSQL into memory.
 def reload_brain():
     global _brain_loaded
-    names, emp_ids, embs = [], [], []
+    names, emp_ids, ecn_codes, embs = [], [], [], []
     seen_keys = set()
 
-    def _add_face(name_val, blob_val, emp_id_val):
+    def _add_face(name_val, blob_val, emp_id_val, ecn_code_val=""):
         if not blob_val or not name_val:
             return
         clean_name = str(name_val).strip()
         clean_emp_id = str(emp_id_val).strip() if emp_id_val is not None else ""
-        dedup_key = f"id:{clean_emp_id}" if clean_emp_id else f"name:{clean_name.lower()}"
+        clean_ecn = str(ecn_code_val).strip() if ecn_code_val is not None else ""
+        dedup_key = f"ecn:{clean_ecn}" if clean_ecn else (f"id:{clean_emp_id}" if clean_emp_id else f"name:{clean_name.lower()}")
         if dedup_key in seen_keys:
             return
         try:
@@ -78,6 +80,7 @@ def reload_brain():
             seen_keys.add(dedup_key)
             names.append(clean_name)
             emp_ids.append(clean_emp_id)
+            ecn_codes.append(clean_ecn)
             embs.append(vec)
         except Exception:
             pass
@@ -88,12 +91,12 @@ def reload_brain():
         conn = get_connection(safe=True)
         if conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT name, avg_embedding, emp_id FROM employees WHERE is_active = 1")
+                cur.execute("SELECT name, avg_embedding, emp_id, ecn_code FROM employees WHERE is_active = 1")
                 for row in cur.fetchall():
                     if isinstance(row, dict):
-                        _add_face(row.get("name"), row.get("avg_embedding"), row.get("emp_id"))
+                        _add_face(row.get("name"), row.get("avg_embedding"), row.get("emp_id"), row.get("ecn_code"))
                     else:
-                        _add_face(row[0], row[1], row[2])
+                        _add_face(row[0], row[1], row[2], row[3] if len(row) > 3 else "")
     except Exception as e:
         print(f"[PostgreSQL reload_brain] {e}")
     finally:
@@ -101,6 +104,7 @@ def reload_brain():
 
     state["known_names"] = names
     state["known_emp_ids"] = emp_ids
+    state["known_ecn_codes"] = ecn_codes
     state["known_embeddings"] = np.array(embs, dtype=np.float32) if embs else None
     _brain_loaded = True
     print(f"AI Brain Ready (PostgreSQL): {len(names)} faces loaded.")

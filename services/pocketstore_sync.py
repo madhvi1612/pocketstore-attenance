@@ -237,97 +237,655 @@ def get_pocketstore_config():
     device_id = get_pocketstore_device_id()
     return api_url, staff_url, api_key, device_id
 
-def fetch_pocketstore_staff(device_id=None, branch=None):
+def _is_deleted_flag(val):
     """
-    Fetch staff list from PocketStore API.
-    GET /api/staff or /api/staff?branch=<branch>
-    Header: X-API-KEY: <key>
+    Interpret PocketStore is_delete field (bool, int, or string):
+      - is_delete: true  (1 / "true")  -> True  (deleted / inactive -> is_active = 0)
+      - is_delete: false (0 / "false") -> False (active -> is_active = 1)
     """
-    api_url, staff_url, api_key, default_device = get_pocketstore_config()
-    target_url = staff_url
-    
-    params = {}
-    if branch is not None and str(branch).strip():
-        # User can pass branch=1, branch="branch 1", etc.
-        b_val = str(branch).strip()
-        # If user passed "branch 1" or "Branch 1", extract number or pass as-is
-        b_clean = b_val.lower().replace("branch", "").strip()
-        params["branch"] = b_clean if b_clean else b_val
-    elif device_id:
-        dev = str(device_id).strip()
-        # If device_id contains branch number like DEVICE-01 -> 1
-        if dev.startswith("DEVICE-") and dev.replace("DEVICE-", "").isdigit():
-            params["branch"] = str(int(dev.replace("DEVICE-", "")))
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return int(val) == 1
+    return str(val or "").strip().lower() in ("1", "true", "yes", "deleted")
 
-    headers = {
-        "X-API-KEY": api_key,
-        "X-API-Key": api_key
-    }
+
+def _extract_external_id(staff_item):
+    """Extract external Staff API primary `id` (mapped to employees.ecn_code)."""
+    if not isinstance(staff_item, dict):
+        return ""
+    for key in ("id", "staff_id", "ecn_code"):
+        val = staff_item.get(key)
+        if val is not None and str(val).strip() != "":
+            return str(val).strip()
+    return ""
+
+
+def _extract_emp_id(staff_item):
+    """Extract numeric `emp_id` (mapped to employees.emp_id)."""
+    if not isinstance(staff_item, dict):
+        return None
+    for key in ("emp_id", "staff_id", "id"):
+        val = staff_item.get(key)
+        if val is not None and str(val).strip() != "":
+            s = str(val).strip()
+            return int(s) if s.lstrip("-").isdigit() else None
+    return None
+
+
+_STAFF_STATUS_CACHE = {"ts": 0.0, "last_attempt_ts": 0.0, "by_ecn": {}, "by_emp_id": {}, "ok": False}
+
+
+def _update_staff_status_cache(raw_staff):
+    """Cache active status (is_active: 1 if is_delete is False, 0 if True) by both ecn_code and emp_id."""
+    import time
+    by_ecn = {}
+    by_emp_id = {}
+    if isinstance(raw_staff, list):
+        for s in raw_staff:
+            if not isinstance(s, dict):
+                continue
+            is_del = _is_deleted_flag(s.get("is_delete"))
+            is_act = not is_del
+            ecn = _extract_external_id(s)
+            if ecn:
+                by_ecn[ecn] = is_act
+            eid = _extract_emp_id(s)
+            if eid is not None:
+                eid_str = str(eid)
+                by_emp_id[eid_str] = bool(by_emp_id.get(eid_str, False) or is_act)
+    _STAFF_STATUS_CACHE["ts"] = time.time()
+    _STAFF_STATUS_CACHE["by_ecn"] = by_ecn
+    _STAFF_STATUS_CACHE["by_emp_id"] = by_emp_id
+    _STAFF_STATUS_CACHE["ok"] = True
+    return by_ecn, by_emp_id
+
+
+def _run_prisma_staff_sync(raw_staff):
+    """Invoke Node Prisma ORM staff sync transaction (`services/prisma_staff_sync.js`)."""
+    import subprocess
+    backend_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script_path = os.path.join(backend_root, "services", "prisma_staff_sync.js")
+    if not os.path.exists(script_path):
+        return None
+    proc = subprocess.run(
+        ["node", script_path],
+        input=json.dumps(raw_staff, default=str),
+        capture_output=True,
+        text=True,
+        cwd=backend_root,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or "Prisma sync failed").strip()
+        raise RuntimeError(f"Prisma staff sync failed: {err_msg}")
+    out = json.loads((proc.stdout or "{}").strip() or "{}")
+    if not out.get("success"):
+        raise RuntimeError(out.get("error") or "Prisma staff sync returned unsuccessful status")
+    return out
+
+
+def _sync_staff_via_collection(raw_staff, registered_faces_col):
+    """Fallback/in-memory sync using registered_faces_col matching Prisma field mapping."""
+    stats = {"total": len(raw_staff), "created": 0, "updated": 0, "deactivated": 0, "reactivated": 0, "skipped": 0}
+    records = []
+
+    for s in raw_staff:
+        if not isinstance(s, dict):
+            stats["skipped"] += 1
+            continue
+        ecn_code = _extract_external_id(s)
+        if not ecn_code:
+            stats["skipped"] += 1
+            continue
+
+        emp_id = _extract_emp_id(s)
+        is_deleted = _is_deleted_flag(s.get("is_delete"))
+        is_active = 0 if is_deleted else 1
+        emp_name = str(s.get("name") or "").strip() or f"Employee {ecn_code}"
+        branch = str(s.get("branch") or "").strip() if s.get("branch") is not None else ""
+        joining_date = str(s.get("joining_date")).strip() if s.get("joining_date") not in (None, "") else None
+        leaving_date = str(s.get("leaving_date")).strip() if s.get("leaving_date") not in (None, "") else None
+
+        existing = None
+        try:
+            existing = registered_faces_col.find_one({"ecn_code": ecn_code})
+        except Exception:
+            existing = None
+
+        if existing:
+            prev_val = existing.get("is_active")
+            prev_active = 1 if prev_val is None else int(prev_val)
+            upd = {
+                "ecn_code": ecn_code,
+                "emp_id": emp_id if emp_id is not None else existing.get("emp_id"),
+                "name": emp_name or existing.get("name", ""),
+                "branch": branch or existing.get("branch", ""),
+                "school_college": branch or existing.get("school_college", ""),
+                "registration_date": joining_date if joining_date is not None else existing.get("registration_date"),
+                "leave_date": leaving_date,
+                "is_active": is_active,
+            }
+            flt = {"id": existing["id"]} if existing.get("id") is not None else {"ecn_code": ecn_code}
+            registered_faces_col.update_one(flt, {"$set": upd})
+            stats["updated"] += 1
+            if prev_active != is_active:
+                if is_active == 0:
+                    stats["deactivated"] += 1
+                else:
+                    stats["reactivated"] += 1
+            merged = dict(existing)
+            merged.update(upd)
+            records.append(merged)
+        else:
+            new_doc = {
+                "ecn_code": ecn_code,
+                "emp_id": emp_id,
+                "name": emp_name,
+                "branch": branch,
+                "school_college": branch,
+                "registration_date": joining_date,
+                "leave_date": leaving_date,
+                "is_active": is_active,
+                "avg_embedding": None,
+                "group_name": "Default",
+                "device_id": "DEVICE-01",
+            }
+            registered_faces_col.update_one({"ecn_code": ecn_code}, {"$set": new_doc}, upsert=True)
+            created_row = registered_faces_col.find_one({"ecn_code": ecn_code}) or new_doc
+            stats["created"] += 1
+            if is_active == 0:
+                stats["deactivated"] += 1
+            records.append(created_row)
+
+    return {"success": True, "stats": stats, "records": records}
+
+
+def sync_pocketstore_staff_to_db(raw_staff, complete=True):
+    """
+    Synchronize External Staff API records into `employees` using Prisma ORM (`services/prisma_staff_sync.js`)
+    inside a single transaction, falling back to collection operations only for mocked unit tests.
+      - API `id` -> `ecn_code` (primary matching reference)
+      - API `emp_id` -> `emp_id`
+      - API `is_delete: false` -> `is_active = 1`
+      - API `is_delete: true`  -> `is_active = 0`
+      - Preserves `avg_embedding` and never deletes records or assumes missing rows are deleted.
+    """
+    if not isinstance(raw_staff, list) or not raw_staff:
+        return {"created": 0, "updated": 0, "deactivated": 0, "reactivated": 0, "skipped": 0}
+
+    _update_staff_status_cache(raw_staff)
 
     try:
-        print(f"[{datetime.now()}] [PocketStore] API CALL -> GET {target_url} | params={params}", flush=True)
-        resp = _get_http_session().get(target_url, headers=headers, params=params, timeout=15)
-        print(f"[{datetime.now()}] [PocketStore] API RESPONSE <- GET {target_url} | HTTP {resp.status_code} | body={resp.text[:500]}", flush=True)
-        if resp.status_code == 200:
-            data = resp.json()
-            raw_staff = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        from core.database import registered_faces_col, log_audit_event
+        from core.postgres_db import PGEmployeesCollection
+    except Exception:
+        return {"created": 0, "updated": 0, "deactivated": 0, "reactivated": 0, "skipped": 0}
 
-            # Normalize staff items to make sure emp_id is present
-            normalized_staff = []
-            for s in raw_staff:
-                if not isinstance(s, dict):
-                    continue
-                # If deleted, skip
-                if s.get("is_delete") == 1:
-                    continue
-                emp_id = s.get("staff_id") or s.get("id") or s.get("emp_id")
-                item = dict(s)
-                item["emp_id"] = emp_id
-                item["id"] = emp_id
-                item["staff_id"] = emp_id
-                normalized_staff.append(item)
+    if registered_faces_col is None:
+        return {"created": 0, "updated": 0, "deactivated": 0, "reactivated": 0, "skipped": 0}
 
-            resp_branch = str(params.get("branch") or "")
+    sync_res = None
+    is_real_pg = isinstance(registered_faces_col, PGEmployeesCollection)
+    if is_real_pg:
+        try:
+            sync_res = _run_prisma_staff_sync(raw_staff)
+        except Exception as prisma_err:
+            print(f"[{datetime.now()}] [PocketStore] Prisma sync error, falling back to PG transaction: {prisma_err}", flush=True)
 
-            # ── Client-side branch filtering ─────────────────────────────────
-            # Enforce strict branch isolation so a manager NEVER sees another branch's staff.
-            if resp_branch:
-                b_num = resp_branch.lower().replace("branch", "").strip()
-                filtered = []
-                for s in normalized_staff:
-                    # PocketStore returns "branch" field like "branch 1", "Branch 1" etc.
-                    s_branch_raw = str(s.get("branch") or "").strip().lower().replace("branch", "").strip()
-                    if s_branch_raw == b_num:
-                        filtered.append(s)
-                # STRICT: always use filtered list, even if empty — never leak other branch staff
-                normalized_staff = filtered
-                if filtered:
-                    print(f"[{datetime.now()}] [PocketStore] After branch filter ({resp_branch}): {len(normalized_staff)} staff")
-                else:
-                    print(f"[{datetime.now()}] [PocketStore] Branch filter '{resp_branch}' found 0 matches — PocketStore may already filter server-side or no staff in this branch")
+    if sync_res is None:
+        sync_res = _sync_staff_via_collection(raw_staff, registered_faces_col)
 
-            print(f"[{datetime.now()}] [PocketStore] Final staff count: {len(normalized_staff)} (Branch: {resp_branch or 'ALL'})")
-            return {
-                "success": True,
-                "count": len(normalized_staff),
-                "branch": resp_branch,
-                "staff": normalized_staff
-            }
-        else:
-            print(f"[{datetime.now()}] [PocketStore] Failed to fetch staff (HTTP {resp.status_code}): {resp.text}")
-            return {
-                "success": False,
-                "message": f"PocketStore returned HTTP {resp.status_code}: {resp.text}",
-                "staff": []
-            }
+    stats = sync_res.get("stats", {})
+    if stats.get("deactivated", 0) > 0 or stats.get("reactivated", 0) > 0:
+        try:
+            import core.ai_model as ai
+            ai.reload_brain()
+        except Exception as ai_err:
+            print(f"[{datetime.now()}] [PocketStore] reload_brain after staff sync warning: {ai_err}", flush=True)
+        try:
+            log_audit_event(
+                event_type="STAFF_SYNC",
+                action=f"Synchronized {len(raw_staff)} PocketStore staff records",
+                status="SUCCESS",
+                category="SYNC",
+                message=f"created={stats.get('created', 0)}, updated={stats.get('updated', 0)}, deactivated={stats.get('deactivated', 0)}, reactivated={stats.get('reactivated', 0)}",
+                details=stats,
+            )
+        except Exception:
+            pass
+
+    return stats
+
+
+def _fetch_all_staff_pages(branch=None, device_id=None, timeout=10):
+    """
+    Fetch all staff records from the external Staff API, supporting both non-paginated
+    and paginated responses (`page`, `totalPages`/`total_pages`, `next_page`, `has_more`).
+    Returns (ok: bool, raw_staff: list, error_message: str | None, base_params: dict).
+    """
+    _, staff_url, api_key, _ = get_pocketstore_config()
+    base_params = {}
+    if branch is not None and str(branch).strip():
+        b_val = str(branch).strip()
+        b_clean = b_val.lower().replace("branch", "").strip()
+        base_params["branch"] = b_clean if b_clean else b_val
+    elif device_id:
+        dev = str(device_id).strip()
+        if dev.startswith("DEVICE-") and dev.replace("DEVICE-", "").isdigit():
+            base_params["branch"] = str(int(dev.replace("DEVICE-", "")))
+
+    headers = {
+        "x-api-key": api_key,
+        "X-API-KEY": api_key,
+        "X-API-Key": api_key,
+    }
+
+    all_items = []
+    seen_page_sigs = set()
+    page = 1
+    max_pages = 50
+
+    try:
+        while page <= max_pages:
+            req_params = dict(base_params)
+            if page > 1:
+                req_params["page"] = page
+
+            print(f"[{datetime.now()}] [PocketStore] API CALL -> GET {staff_url} | params={req_params}", flush=True)
+            resp = _get_http_session().get(staff_url, headers=headers, params=req_params, timeout=timeout)
+            print(f"[{datetime.now()}] [PocketStore] API RESPONSE <- GET {staff_url} | HTTP {resp.status_code} | body={resp.text[:500]}", flush=True)
+
+            if resp.status_code != 200:
+                return False, [], f"PocketStore returned HTTP {resp.status_code}: {resp.text}", base_params
+
+            try:
+                payload = resp.json()
+            except Exception as je:
+                return False, [], f"Invalid JSON response from PocketStore Staff API: {je}", base_params
+
+            page_items = payload.get("data", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+            if not isinstance(page_items, list):
+                return False, [], "Unexpected staff payload format from PocketStore API.", base_params
+
+            if not page_items:
+                break
+
+            page_sig = tuple(_extract_external_id(x) or str(x.get("emp_id")) for x in page_items[:10] if isinstance(x, dict))
+            if page > 1 and page_sig and page_sig in seen_page_sigs:
+                break
+            if page_sig:
+                seen_page_sigs.add(page_sig)
+
+            all_items.extend(page_items)
+
+            # Determine if API actually has further pages
+            has_next = False
+            if isinstance(payload, dict):
+                pag = payload.get("pagination") if isinstance(payload.get("pagination"), dict) else {}
+                total_pages = payload.get("total_pages") or payload.get("totalPages") or pag.get("total_pages") or pag.get("totalPages")
+                next_page = payload.get("next_page") or payload.get("nextPage") or pag.get("next_page") or pag.get("nextPage") or payload.get("next")
+                has_more = payload.get("has_more") if "has_more" in payload else payload.get("hasMore", pag.get("has_more", pag.get("hasMore")))
+
+                if total_pages is not None and str(total_pages).isdigit() and int(total_pages) > page:
+                    has_next = True
+                elif next_page is not None and str(next_page).strip().lower() not in ("", "none", "null", "false", "0"):
+                    has_next = True
+                elif isinstance(has_more, bool) and has_more:
+                    has_next = True
+
+            if not has_next:
+                break
+            page += 1
+
+        return True, all_items, None, base_params
     except Exception as e:
         err_str = str(e)
-        print(f"[{datetime.now()}] [PocketStore] Error fetching staff: {err_str}")
+        print(f"[{datetime.now()}] [PocketStore] Error fetching staff: {err_str}", flush=True)
+        return False, [], f"Cannot connect to PocketStore server ({staff_url}): {err_str}", base_params
+
+
+def prepare_staff_for_registration(external_id=None, emp_id=None):
+    """
+    Real-time Face Registration Integration (Workflow A + B, fail-closed):
+      1. Fetch & synchronize latest staff records from the external Staff API (Prisma ORM).
+      2. Fail closed (503) if the Staff API is unreachable or returns an invalid response.
+      3. Identify employee strictly by external `id` (`ecn_code`).
+      4. Block registration if missing or if API `is_delete = true` (`is_active = 0`).
+      5. Allow registration if `is_delete = false` (`is_active = 1`) and return DB employee record.
+    """
+    ext_str = str(external_id or "").strip()
+    emp_str = str(emp_id or "").strip()
+    if not ext_str:
+        ext_str = emp_str
+
+    if not ext_str:
+        return {
+            "allowed": False,
+            "http_status": 400,
+            "message": "External employee identifier (ecn_code / API id) is required for face registration.",
+            "employee": None,
+            "api_synced": False,
+        }
+
+    ok, raw_staff, err_msg, _ = _fetch_all_staff_pages(timeout=8)
+    if not ok:
+        try:
+            from core.database import log_audit_event
+            log_audit_event(
+                event_type="STAFF_API_UNAVAILABLE",
+                action="Blocked registration due to unreachable Staff API",
+                status="FAILED",
+                category="SYNC",
+                emp_id=emp_str,
+                message=err_msg or "Staff API unreachable",
+                details={"ecn_code": ext_str},
+            )
+        except Exception:
+            pass
+        return {
+            "allowed": False,
+            "http_status": 503,
+            "message": "Staff API is unavailable; cannot verify employee status for registration. Please try again later.",
+            "employee": None,
+            "api_synced": False,
+            "api_error": err_msg,
+        }
+
+    sync_pocketstore_staff_to_db(raw_staff, complete=True)
+
+    # Check whether external id exists in fetched API response
+    matched_api = None
+    for s in raw_staff:
+        if isinstance(s, dict) and _extract_external_id(s) == ext_str:
+            matched_api = s
+            break
+
+    if not matched_api:
+        try:
+            from core.database import log_audit_event
+            log_audit_event(
+                event_type="EMPLOYEE_NOT_FOUND_IN_STAFF_API",
+                action=f"Blocked registration: ecn_code {ext_str} missing in Staff API",
+                status="REJECTED",
+                category="SECURITY",
+                emp_id=emp_str,
+                message=f"Employee ecn_code={ext_str} not found in Staff API.",
+                details={"ecn_code": ext_str},
+            )
+        except Exception:
+            pass
+        return {
+            "allowed": False,
+            "http_status": 403,
+            "message": f"Employee '{ext_str}' was not found in the external Staff API. Face registration is not allowed.",
+            "employee": None,
+            "api_synced": True,
+        }
+
+    try:
+        from core.database import registered_faces_col
+    except Exception:
+        registered_faces_col = None
+
+    emp_row = None
+    if registered_faces_col is not None:
+        try:
+            emp_row = registered_faces_col.find_one({"ecn_code": ext_str})
+        except Exception:
+            emp_row = None
+
+    if not emp_row:
+        is_act = 0 if _is_deleted_flag(matched_api.get("is_delete")) else 1
+        emp_row = {
+            "ecn_code": ext_str,
+            "emp_id": _extract_emp_id(matched_api),
+            "name": str(matched_api.get("name") or "").strip(),
+            "branch": str(matched_api.get("branch") or "").strip(),
+            "registration_date": matched_api.get("joining_date"),
+            "leave_date": matched_api.get("leaving_date"),
+            "is_active": is_act,
+        }
+
+    raw_act = emp_row.get("is_active")
+    is_act = 1 if raw_act is None else int(raw_act)
+    if is_act != 1:
+        return {
+            "allowed": False,
+            "http_status": 403,
+            "message": "Employee is deleted or inactive. Face recognition is not allowed.",
+            "employee": emp_row,
+            "api_synced": True,
+        }
+    return {
+        "allowed": True,
+        "http_status": 200,
+        "message": "Employee is active for face registration.",
+        "employee": emp_row,
+        "api_synced": True,
+    }
+
+
+def maybe_sync_pocketstore_staff(cache_ttl=60, force=False, timeout=4):
+    """
+    Sync external Staff API -> DB at most once every `cache_ttl` seconds (unless `force=True`).
+    Never deactivates existing records if the external API is unreachable or fails.
+    """
+    import time
+    now = time.time()
+    last_try = _STAFF_STATUS_CACHE.get("last_attempt_ts", 0.0)
+    if not force and (now - last_try) <= cache_ttl:
+        return _STAFF_STATUS_CACHE.get("ok", False)
+
+    _STAFF_STATUS_CACHE["last_attempt_ts"] = now
+    ok, raw_staff, _err_msg, _ = _fetch_all_staff_pages(timeout=timeout)
+    if ok:
+        sync_pocketstore_staff_to_db(raw_staff, complete=True)
+        return True
+    return False
+
+
+def verify_employee_realtime_status(ecn_code=None, emp_id=None):
+    """
+    Real-time fail-closed status check against the Staff API during face scan (Section 4 & 5):
+      1. Calls Staff API directly to inspect latest `is_delete` value for `ecn_code` (= API `id`).
+      2. If Staff API is unreachable / errors -> fails closed (503) without modifying local DB.
+      3. If employee is missing in Staff API -> blocks scan (403) without deleting local DB record and logs event.
+      4. If `is_delete = true` -> immediately updates local `is_active = 0` (preserving avg_embedding), reloads AI brain, and blocks scan (403).
+      5. If `is_delete = false` -> ensures local `is_active = 1` and allows scan (200).
+    """
+    ext_str = str(ecn_code or "").strip()
+    emp_str = str(emp_id or "").strip()
+    if not ext_str:
+        return {
+            "allowed": False,
+            "http_status": 403,
+            "code": "MISSING_EXTERNAL_ECN_CODE",
+            "message": "Employee external identifier (ecn_code) is missing. Face recognition is not allowed.",
+            "employee": None,
+        }
+
+    ok, raw_staff, err_msg, _ = _fetch_all_staff_pages(timeout=5)
+    if not ok:
+        try:
+            from core.database import log_audit_event
+            log_audit_event(
+                event_type="STAFF_API_UNAVAILABLE",
+                action=f"Blocked face scan for ecn_code {ext_str}: Staff API unavailable",
+                status="FAILED",
+                category="SYNC",
+                emp_id=emp_str,
+                message=err_msg or "Staff API unreachable",
+                details={"ecn_code": ext_str},
+            )
+        except Exception:
+            pass
+        return {
+            "allowed": False,
+            "http_status": 503,
+            "code": "STAFF_API_UNAVAILABLE",
+            "message": "Cannot verify employee status: external Staff API cannot be reached.",
+            "employee": None,
+        }
+
+    # Match strictly by API `id` == local `ecn_code`
+    matched_api = None
+    for s in raw_staff:
+        if isinstance(s, dict) and _extract_external_id(s) == ext_str:
+            matched_api = s
+            break
+
+    if not matched_api:
+        try:
+            from core.database import log_audit_event
+            log_audit_event(
+                event_type="EMPLOYEE_NOT_FOUND_IN_STAFF_API",
+                action=f"Face scan blocked: ecn_code {ext_str} missing in Staff API",
+                status="REJECTED",
+                category="SECURITY",
+                emp_id=emp_str,
+                message="Employee record not found in external Staff API.",
+                details={"ecn_code": ext_str},
+            )
+        except Exception:
+            pass
+        return {
+            "allowed": False,
+            "http_status": 403,
+            "code": "EMPLOYEE_NOT_FOUND_IN_API",
+            "message": "Employee is deleted or inactive. Face recognition is not allowed.",
+            "employee": None,
+        }
+
+    # Immediately sync matched employee into local DB via Prisma ORM (updates is_active while preserving avg_embedding)
+    sync_pocketstore_staff_to_db([matched_api], complete=False)
+
+    is_deleted = _is_deleted_flag(matched_api.get("is_delete"))
+    try:
+        from core.database import registered_faces_col
+        local_row = registered_faces_col.find_one({"ecn_code": ext_str}) if registered_faces_col is not None else None
+    except Exception:
+        local_row = None
+
+    if is_deleted:
+        try:
+            import core.ai_model as ai
+            ai.reload_brain()
+        except Exception:
+            pass
+        try:
+            from core.database import log_audit_event
+            log_audit_event(
+                event_type="SOFT_DELETED_FACE_BLOCKED",
+                action=f"Blocked face scan for deleted employee ecn_code {ext_str}",
+                status="REJECTED",
+                category="SECURITY",
+                emp_id=emp_str,
+                emp_name=str(matched_api.get("name") or ""),
+                branch=str(matched_api.get("branch") or ""),
+                message="Employee is deleted or inactive. Face recognition is not allowed.",
+                details={"ecn_code": ext_str, "is_delete": True, "is_active": 0},
+            )
+        except Exception:
+            pass
+        return {
+            "allowed": False,
+            "http_status": 403,
+            "code": "EMPLOYEE_DELETED_OR_INACTIVE",
+            "message": "Employee is deleted or inactive. Face recognition is not allowed.",
+            "employee": local_row,
+        }
+
+    return {
+        "allowed": True,
+        "http_status": 200,
+        "code": "ACTIVE",
+        "message": "Employee is active.",
+        "employee": local_row,
+    }
+
+
+def verify_pocketstore_emp_active(emp_id=None, external_id=None, cache_ttl=0):
+    """Compatibility wrapper returning (allowed: bool, message: str) from real-time Staff API check."""
+    res = verify_employee_realtime_status(ecn_code=external_id or emp_id, emp_id=emp_id)
+    return bool(res.get("allowed")), str(res.get("message") or "")
+
+
+def fetch_pocketstore_staff(device_id=None, branch=None, include_deleted=False):
+    """
+    Fetch staff list from PocketStore API with pagination + Prisma DB synchronization.
+    Mapping:
+      - API `id` -> `ecn_code`
+      - API `emp_id` -> `emp_id`
+      - API `is_delete: false` -> `is_active: 1` (active)
+      - API `is_delete: true`  -> `is_active: 0` (deleted/inactive)
+    """
+    ok, raw_staff, err_msg, params = _fetch_all_staff_pages(branch=branch, device_id=device_id, timeout=15)
+    if not ok:
         return {
             "success": False,
-            "message": f"Cannot connect to PocketStore server ({target_url}): {err_str}",
+            "message": err_msg or "Failed to fetch staff from PocketStore API.",
             "staff": []
         }
+
+    # Synchronize all fetched staff records into PostgreSQL via Prisma ORM
+    sync_stats = sync_pocketstore_staff_to_db(raw_staff, complete=True)
+
+    # Normalize & deduplicate staff items by external id (`ecn_code`):
+    # is_delete=False -> is_active=1 (active), is_delete=True -> is_active=0 (deleted)
+    normalized_staff = []
+    seen_external_ids = set()
+    for s in raw_staff:
+        if not isinstance(s, dict):
+            continue
+        is_deleted = _is_deleted_flag(s.get("is_delete"))
+        is_active_int = 0 if is_deleted else 1
+        if is_active_int == 0 and not include_deleted:
+            continue
+
+        ecn_code = _extract_external_id(s)
+        emp_id = _extract_emp_id(s)
+        dedup_key = ecn_code or (str(emp_id) if emp_id is not None else "")
+        if not dedup_key or dedup_key in seen_external_ids:
+            continue
+        seen_external_ids.add(dedup_key)
+
+        item = dict(s)
+        item["id"] = int(ecn_code) if ecn_code.isdigit() else ecn_code
+        item["staff_id"] = item["id"]
+        item["ecn_code"] = ecn_code
+        item["emp_id"] = emp_id
+        item["is_delete"] = bool(is_deleted)
+        item["is_active"] = is_active_int
+        normalized_staff.append(item)
+
+    resp_branch = str(params.get("branch") or "")
+
+    # ── Client-side branch filtering ─────────────────────────────────
+    # Enforce strict branch isolation so a manager NEVER sees another branch's staff.
+    if resp_branch:
+        b_num = resp_branch.lower().replace("branch", "").strip()
+        filtered = []
+        for s in normalized_staff:
+            # PocketStore returns "branch" field like "branch 1", "Branch 1" etc.
+            s_branch_raw = str(s.get("branch") or "").strip().lower().replace("branch", "").strip()
+            if s_branch_raw == b_num:
+                filtered.append(s)
+        # STRICT: always use filtered list, even if empty — never leak other branch staff
+        normalized_staff = filtered
+        if filtered:
+            print(f"[{datetime.now()}] [PocketStore] After branch filter ({resp_branch}): {len(normalized_staff)} staff")
+        else:
+            print(f"[{datetime.now()}] [PocketStore] Branch filter '{resp_branch}' found 0 matches — PocketStore may already filter server-side or no staff in this branch")
+
+    print(f"[{datetime.now()}] [PocketStore] Final staff count: {len(normalized_staff)} (Branch: {resp_branch or 'ALL'})")
+    return {
+        "success": True,
+        "count": len(normalized_staff),
+        "branch": resp_branch,
+        "sync_stats": sync_stats,
+        "staff": normalized_staff
+    }
 
 def load_manual_emp_map():
     """

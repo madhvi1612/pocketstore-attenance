@@ -709,19 +709,19 @@ class PGEmployeesCollection:
             return None
         try:
             with conn.cursor() as cur:
-                if "emp_id" in filter_spec and filter_spec["emp_id"] is not None:
+                if "id" in filter_spec and filter_spec["id"] is not None:
+                    cur.execute("SELECT * FROM employees WHERE id = %s LIMIT 1", (int(filter_spec["id"]),))
+                elif "_id" in filter_spec and filter_spec["_id"] is not None:
+                    cur.execute("SELECT * FROM employees WHERE id = %s LIMIT 1", (int(filter_spec["_id"]),))
+                elif "ecn_code" in filter_spec and filter_spec["ecn_code"]:
+                    cur.execute("SELECT * FROM employees WHERE UPPER(TRIM(ecn_code)) = UPPER(TRIM(%s)) LIMIT 1", (str(filter_spec["ecn_code"]),))
+                elif "emp_id" in filter_spec and filter_spec["emp_id"] is not None:
                     emp_s = str(filter_spec["emp_id"]).strip()
                     if not emp_s.isdigit():
                         return None
                     cur.execute("SELECT * FROM employees WHERE emp_id = %s LIMIT 1", (int(emp_s),))
-                elif "ecn_code" in filter_spec and filter_spec["ecn_code"]:
-                    cur.execute("SELECT * FROM employees WHERE UPPER(TRIM(ecn_code)) = UPPER(TRIM(%s)) LIMIT 1", (str(filter_spec["ecn_code"]),))
                 elif "name" in filter_spec:
                     cur.execute("SELECT * FROM employees WHERE LOWER(TRIM(name)) = LOWER(TRIM(%s)) LIMIT 1", (str(filter_spec["name"]),))
-                elif "_id" in filter_spec:
-                    cur.execute("SELECT * FROM employees WHERE id = %s LIMIT 1", (int(filter_spec["_id"]),))
-                elif "id" in filter_spec:
-                    cur.execute("SELECT * FROM employees WHERE id = %s LIMIT 1", (int(filter_spec["id"]),))
                 else:
                     return None
                 return _normalize_emp_row(cur.fetchone())
@@ -729,7 +729,7 @@ class PGEmployeesCollection:
             release_connection(conn)
 
     def find_all_by_emp_id(self, emp_id):
-        """Return up to 2 employee records matching exact emp_id for strict uniqueness verification."""
+        """Return employee records matching exact emp_id for strict uniqueness verification."""
         if emp_id is None or str(emp_id).strip() == "":
             return []
         emp_str = str(emp_id).strip()
@@ -740,7 +740,7 @@ class PGEmployeesCollection:
             return []
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT * FROM employees WHERE emp_id = %s LIMIT 2", (int(emp_str),))
+                cur.execute("SELECT * FROM employees WHERE emp_id = %s ORDER BY (avg_embedding IS NOT NULL) DESC, id ASC LIMIT 10", (int(emp_str),))
                 rows = cur.fetchall() or []
                 return [_normalize_emp_row(r) for r in rows]
         finally:
@@ -810,21 +810,21 @@ class PGEmployeesCollection:
                 if not set_clauses:
                     return
 
-                if "emp_id" in filter_spec and filter_spec["emp_id"] is not None:
+                if "id" in filter_spec and filter_spec["id"] is not None:
+                    where_clause = "id = %s"
+                    params.append(int(filter_spec["id"]))
+                elif "_id" in filter_spec and filter_spec["_id"] is not None:
+                    where_clause = "id = %s"
+                    params.append(int(filter_spec["_id"]))
+                elif "ecn_code" in filter_spec and filter_spec["ecn_code"]:
+                    where_clause = "UPPER(TRIM(ecn_code)) = UPPER(TRIM(%s))"
+                    params.append(str(filter_spec["ecn_code"]))
+                elif "emp_id" in filter_spec and filter_spec["emp_id"] is not None:
                     where_clause = "emp_id = %s"
                     params.append(int(filter_spec["emp_id"]))
-                elif "ecn_code" in filter_spec and filter_spec["ecn_code"]:
-                    where_clause = "ecn_code = %s"
-                    params.append(str(filter_spec["ecn_code"]))
                 elif "name" in filter_spec:
                     where_clause = "LOWER(TRIM(name)) = LOWER(TRIM(%s))"
                     params.append(str(filter_spec["name"]))
-                elif "_id" in filter_spec:
-                    where_clause = "id = %s"
-                    params.append(int(filter_spec["_id"]))
-                elif "id" in filter_spec:
-                    where_clause = "id = %s"
-                    params.append(int(filter_spec["id"]))
                 else:
                     return
 
@@ -883,17 +883,37 @@ class PGEmployeesCollection:
         finally:
             release_connection(conn)
 
-    def delete_one(self, filter_spec):
+    def delete_one(self, filter_spec, hard=False):
+        """Soft-delete employee (is_active = 0) by default; hard=True only for explicit cleanup."""
         conn = get_connection()
         try:
             with conn.cursor() as cur:
+                if hard:
+                    if "emp_id" in filter_spec and filter_spec["emp_id"] is not None:
+                        cur.execute("DELETE FROM employees WHERE emp_id = %s", (int(filter_spec["emp_id"]),))
+                    elif "name" in filter_spec:
+                        cur.execute("DELETE FROM employees WHERE LOWER(TRIM(name)) = LOWER(TRIM(%s))", (str(filter_spec["name"]),))
+                    elif "_id" in filter_spec or "id" in filter_spec:
+                        emp_id = filter_spec.get("_id") or filter_spec.get("id")
+                        cur.execute("DELETE FROM employees WHERE id = %s", (int(emp_id),))
+                    return
+
                 if "emp_id" in filter_spec and filter_spec["emp_id"] is not None:
-                    cur.execute("DELETE FROM employees WHERE emp_id = %s", (int(filter_spec["emp_id"]),))
+                    cur.execute(
+                        "UPDATE employees SET is_active = 0, leave_date = COALESCE(leave_date, CURRENT_DATE::text), updated_at = CURRENT_TIMESTAMP WHERE emp_id = %s",
+                        (int(filter_spec["emp_id"]),)
+                    )
                 elif "name" in filter_spec:
-                    cur.execute("DELETE FROM employees WHERE LOWER(TRIM(name)) = LOWER(TRIM(%s))", (str(filter_spec["name"]),))
+                    cur.execute(
+                        "UPDATE employees SET is_active = 0, leave_date = COALESCE(leave_date, CURRENT_DATE::text), updated_at = CURRENT_TIMESTAMP WHERE LOWER(TRIM(name)) = LOWER(TRIM(%s))",
+                        (str(filter_spec["name"]),)
+                    )
                 elif "_id" in filter_spec or "id" in filter_spec:
                     emp_id = filter_spec.get("_id") or filter_spec.get("id")
-                    cur.execute("DELETE FROM employees WHERE id = %s", (int(emp_id),))
+                    cur.execute(
+                        "UPDATE employees SET is_active = 0, leave_date = COALESCE(leave_date, CURRENT_DATE::text), updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                        (int(emp_id),)
+                    )
         finally:
             release_connection(conn)
 
